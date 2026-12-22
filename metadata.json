@@ -1,0 +1,6 @@
+{
+  "name": "Trame",
+  "description": "Réseau social ouvert à tous, pensé pour mobile : découvrez, publiez, aimez, commentez et échangez librement entre membres et créateurs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
