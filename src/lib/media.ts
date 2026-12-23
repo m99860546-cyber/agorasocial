@@ -13,9 +13,25 @@ export function isSafeImageUrl(raw: string | null | undefined): boolean {
   if (trimmed.startsWith('/src/assets/') || trimmed.startsWith('/')) {
     return !trimmed.startsWith('//');
   }
+  if (trimmed.startsWith('blob:')) {
+    return true;
+  }
   if (/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(trimmed)) {
     return true;
   }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeVideoUrl(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('blob:')) return true;
+  if (trimmed.startsWith('/')) return !trimmed.startsWith('//');
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === 'https:';

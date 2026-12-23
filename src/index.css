@@ -6,11 +6,13 @@
 }
 
 @layer base {
-  html {
+  html,
+  body {
     font-family: var(--font-sans);
-    background-color: #F7F8FA;
-    color: #111827;
+    background-color: #FFFFFF;
+    color: #0F172A;
     -webkit-tap-highlight-color: transparent;
+    overflow-x: clip;
   }
 
   h1, h2, h3, .font-display {
@@ -28,7 +30,7 @@
 
 @keyframes sheetSlideUp {
   from {
-    transform: translateY(18px);
+    transform: translateY(20px);
     opacity: 0;
   }
   to {
@@ -37,12 +39,46 @@
   }
 }
 
+@keyframes likePop {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(1.28);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes kenBurns {
+  0% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
 .animate-sheet-up {
   animation: sheetSlideUp 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.animate-like-pop {
+  animation: likePop 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-ken-burns {
+  animation: kenBurns 14s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .animate-sheet-up {
+  .animate-sheet-up,
+  .animate-like-pop,
+  .animate-ken-burns {
     animation: none;
   }
 }

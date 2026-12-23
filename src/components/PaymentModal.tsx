@@ -1,11 +1,11 @@
 import React from 'react';
 import { X } from 'lucide-react';
-import { PaymentRecord, Post, Profile } from '../types/social';
+import { FeedPost, PaymentRecord } from '../types/social';
 import { PaymentPanel } from './PaymentPanel';
 
 interface PaymentModalProps {
-  post: Post | null;
-  author: Profile | null;
+  post: FeedPost | null;
+  authorLabel?: string;
   payments: PaymentRecord[];
   onClose: () => void;
   onInitiatePayment: (params: {
@@ -16,15 +16,15 @@ interface PaymentModalProps {
 
 export const PaymentModal: React.FC<PaymentModalProps> = ({
   post,
-  author,
+  authorLabel,
   payments,
   onClose,
   onInitiatePayment,
 }) => {
   if (!post) return null;
 
-  const purpose = author
-    ? `Soutien publication (@${author.username})`
+  const purpose = authorLabel
+    ? `Soutien publication (${authorLabel})`
     : 'Soutien publication';
 
   return (
@@ -55,8 +55,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
         </div>
 
         <p className="mt-1 text-sm text-slate-500">
-          {author
-            ? `Soutenez la publication de @${author.username} avec Wave ou Orange Money.`
+          {authorLabel
+            ? `Soutenez la publication de ${authorLabel} avec Wave ou Orange Money.`
             : 'Soutenez cette publication avec Wave ou Orange Money.'}
         </p>
 

@@ -1,254 +1,394 @@
 import React, { useRef, useState } from 'react';
-import { ImagePlus, Link2, Loader2, X } from 'lucide-react';
+import { Film, FileText, ImagePlus, PlaySquare, Trash2, Video } from 'lucide-react';
 import {
-  CompressedImageResult,
-  compressImageFile,
-  formatKb,
-  parseExternalVideoUrl,
-} from '../lib/media';
-import { Profile, Topic, TOPICS } from '../types/social';
-import { Avatar } from './Avatar';
+  LongVideo,
+  POST_CATEGORIES,
+  PostCategory,
+  PublishFormat,
+  SAMPLE_VIDEO_OPTIONS,
+  VIDEO_CATEGORIES,
+  VideoCategory,
+} from '../types/social';
+import { compressImageFile, formatKb } from '../lib/media';
 
 interface PublishViewProps {
-  currentUser: Profile | null;
-  onPublish: (params: {
+  onPublishPost: (payload: {
     content: string;
-    topic: Topic;
+    category: PostCategory;
     imageUrl: string | null;
-    imageSizeKb: number | null;
-    videoUrl: string | null;
-  }) => Promise<void>;
-  onRequireAuth: () => void;
+  }) => void;
+  onPublishShort: (payload: {
+    caption: string;
+    category: PostCategory;
+    videoUrl: string;
+    posterUrl: string;
+  }) => void;
+  onPublishVideo: (payload: {
+    title: string;
+    description: string;
+    category: Exclude<VideoCategory, 'Tout'>;
+    videoUrl: string;
+    thumbnailUrl: string;
+    duration: string;
+  }) => void;
 }
 
+const DEFAULT_SHORT_POSTER = '/src/assets/images/post_paris_cafe_1797970889272.jpg';
+const DEFAULT_VIDEO_THUMB = '/src/assets/images/thumb_tech_video_1798041466361.jpg';
+
+const LONG_VIDEO_CATS = VIDEO_CATEGORIES.filter(
+  (c): c is Exclude<VideoCategory, 'Tout'> => c !== 'Tout'
+);
+
 export const PublishView: React.FC<PublishViewProps> = ({
-  currentUser,
-  onPublish,
-  onRequireAuth,
+  onPublishPost,
+  onPublishShort,
+  onPublishVideo,
 }) => {
-  const [content, setContent] = useState('');
-  const [topic, setTopic] = useState<Topic>('Discussions');
-  const [compressedImg, setCompressedImg] = useState<CompressedImageResult | null>(null);
-  const [videoUrl, setVideoUrl] = useState('');
-  const [compressing, setCompressing] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const [format, setFormat] = useState<PublishFormat>('post');
+  const [postCategory, setPostCategory] = useState<PostCategory>('Lifestyle');
+  const [videoCategory, setVideoCategory] = useState<LongVideo['category']>('Lifestyle');
+  const [title, setTitle] = useState('');
+  const [text, setText] = useState('');
+  const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const [imageInfo, setImageInfo] = useState<string | null>(null);
+  const [videoUrl, setVideoUrl] = useState<string>(SAMPLE_VIDEO_OPTIONS[0].url);
+  const [localVideoName, setLocalVideoName] = useState<string | null>(null);
+  const [duration, setDuration] = useState('04:30');
   const [error, setError] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [processing, setProcessing] = useState(false);
 
-  if (!currentUser) {
-    return (
-      <div className="bg-white px-5 py-12 text-center sm:rounded-2xl sm:border sm:border-slate-200/80">
-        <h2 className="font-display text-xl font-bold text-slate-900">
-          Connectez-vous pour publier
-        </h2>
-        <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-slate-600">
-          Tout le monde peut partager des idées, des photos compressées ou des liens vidéo sur AgoraSocial, sans barrière.
-        </p>
-        <button
-          type="button"
-          onClick={onRequireAuth}
-          className="mt-6 min-h-[46px] rounded-xl bg-blue-700 px-6 text-sm font-semibold text-white transition-colors hover:bg-blue-800"
-        >
-          Se connecter ou créer un compte
-        </button>
-      </div>
-    );
-  }
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
 
-  const parsedVideo = videoUrl.trim() ? parseExternalVideoUrl(videoUrl) : null;
-  const hasInvalidVideo = videoUrl.trim().length > 0 && !parsedVideo;
-
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setError(null);
-    setCompressing(true);
+    setProcessing(true);
     try {
-      const result = await compressImageFile(file, { maxDimension: 1080, quality: 0.72 });
-      setCompressedImg(result);
-      setVideoUrl(''); // Image OU lien vidéo pour garder un fil léger
+      const result = await compressImageFile(file, { maxDimension: 1200, quality: 0.78 });
+      setImagePreview(result.dataUrl);
+      setImageInfo(
+        `${formatKb(result.compressedKb)} (réduit de ${result.savingsPercent} %)`
+      );
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Impossible de compresser cette image."
+        err instanceof Error ? err.message : "Impossible d'importer cette image."
       );
     } finally {
-      setCompressing(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+      setProcessing(false);
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleVideoFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith('video/')) {
+      setError('Veuillez choisir un fichier vidéo valide (MP4, WebM, MOV).');
+      return;
+    }
+    setError(null);
+    const blobUrl = URL.createObjectURL(file);
+    setVideoUrl(blobUrl);
+    setLocalVideoName(file.name);
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    if (!content.trim()) {
-      setError('Écrivez quelques mots avant de publier.');
-      return;
-    }
-    if (hasInvalidVideo) {
-      setError('Veuillez saisir un lien vidéo valide commençant par https://');
-      return;
-    }
 
-    setSubmitting(true);
-    try {
-      await onPublish({
-        content: content.trim(),
-        topic,
-        imageUrl: compressedImg?.dataUrl ?? null,
-        imageSizeKb: compressedImg?.compressedKb ?? null,
-        videoUrl: parsedVideo ? parsedVideo.safeUrl : null,
+    if (format === 'post') {
+      if (!text.trim() && !imagePreview) {
+        setError('Ajoutez un message ou une photo avant de publier.');
+        return;
+      }
+      onPublishPost({
+        content: text.trim() || 'Nouveau partage photo',
+        category: postCategory,
+        imageUrl: imagePreview,
       });
-      setContent('');
-      setCompressedImg(null);
-      setVideoUrl('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erreur lors de la publication.');
-    } finally {
-      setSubmitting(false);
+    } else if (format === 'short') {
+      if (!text.trim()) {
+        setError('Ajoutez une courte légende pour votre Short.');
+        return;
+      }
+      onPublishShort({
+        caption: text.trim(),
+        category: postCategory,
+        videoUrl,
+        posterUrl: imagePreview || DEFAULT_SHORT_POSTER,
+      });
+    } else {
+      if (!title.trim()) {
+        setError('Indiquez un titre pour votre vidéo.');
+        return;
+      }
+      onPublishVideo({
+        title: title.trim(),
+        description: text.trim() || title.trim(),
+        category: videoCategory,
+        videoUrl,
+        thumbnailUrl: imagePreview || DEFAULT_VIDEO_THUMB,
+        duration: duration.trim() || '04:30',
+      });
     }
   };
 
   return (
-    <div className="bg-white px-4 py-5 sm:rounded-2xl sm:border sm:border-slate-200/80 sm:px-6 sm:py-6">
-      <div className="flex items-center gap-3 pb-4 border-b border-slate-100">
-        <Avatar name={currentUser.display_name} src={currentUser.avatar_url} size="md" />
-        <div>
-          <span className="text-sm font-semibold text-slate-900">
-            {currentUser.display_name}
-          </span>
-          <p className="text-xs text-slate-500">@{currentUser.username} · Nouvelle publication</p>
-        </div>
+    <div className="bg-white px-4 py-5 sm:px-5">
+      <h1 className="font-display text-xl font-bold text-slate-900">
+        Publier sur AgoraSocial
+      </h1>
+      <p className="mt-1 text-sm text-slate-500">
+        Choisissez votre format : discussion avec photo, Short vertical ou vidéo complète.
+      </p>
+
+      {/* Sélecteur de format */}
+      <div className="mt-5 grid grid-cols-3 gap-2">
+        {[
+          { id: 'post' as const, label: 'Post', icon: FileText },
+          { id: 'short' as const, label: 'Short (9:16)', icon: Film },
+          { id: 'video' as const, label: 'Vidéo (16:9)', icon: PlaySquare },
+        ].map(({ id, label, icon: Icon }) => {
+          const active = format === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                setFormat(id);
+                setError(null);
+              }}
+              className={`flex min-h-[52px] flex-col items-center justify-center gap-1 rounded-xl border px-2 py-2 text-xs font-semibold transition-colors ${
+                active
+                  ? 'border-blue-700 bg-blue-50 text-blue-800'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <Icon className="h-4 w-4 shrink-0" />
+              <span className="whitespace-nowrap">{label}</span>
+            </button>
+          );
+        })}
       </div>
 
-      <form onSubmit={handleSubmit} className="mt-4 space-y-5">
+      <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+        {format === 'video' && (
+          <div>
+            <label
+              htmlFor="video-title"
+              className="block text-xs font-semibold text-slate-700"
+            >
+              Titre de la vidéo
+            </label>
+            <input
+              id="video-title"
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Ex. Mon week-end photo à Bordeaux"
+              maxLength={120}
+              className="mt-1.5 min-h-[46px] w-full rounded-xl border border-slate-200 bg-white px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+            />
+          </div>
+        )}
+
+        {/* Catégorie */}
         <div>
-          <label htmlFor="post-content" className="sr-only">
-            Votre message
+          <span className="block text-xs font-semibold text-slate-700">
+            Catégorie
+          </span>
+          <div className="no-scrollbar mt-2 flex gap-1.5 overflow-x-auto pb-0.5">
+            {format === 'video'
+              ? LONG_VIDEO_CATS.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setVideoCategory(cat)}
+                    className={`min-h-[36px] shrink-0 whitespace-nowrap rounded-lg px-3 text-xs font-semibold transition-colors ${
+                      videoCategory === cat
+                        ? 'bg-blue-700 text-white'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))
+              : POST_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setPostCategory(cat)}
+                    className={`min-h-[36px] shrink-0 whitespace-nowrap rounded-lg px-3 text-xs font-semibold transition-colors ${
+                      postCategory === cat
+                        ? 'bg-blue-700 text-white'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+          </div>
+        </div>
+
+        {/* Texte / Légende / Description */}
+        <div>
+          <label
+            htmlFor="publish-text"
+            className="block text-xs font-semibold text-slate-700"
+          >
+            {format === 'post'
+              ? 'Votre message'
+              : format === 'short'
+              ? 'Légende du Short'
+              : 'Description'}
           </label>
           <textarea
-            id="post-content"
-            rows={5}
+            id="publish-text"
+            rows={format === 'short' ? 3 : 5}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            placeholder={
+              format === 'post'
+                ? 'Partagez une idée, une photo ou lancez une discussion...'
+                : format === 'short'
+                ? 'Décrivez votre vidéo courte en quelques mots...'
+                : 'Présentez le contenu et les moments clés de votre vidéo...'
+            }
             maxLength={1200}
-            value={content}
-            onChange={(e) => setContent(e.target.value)}
-            placeholder="Partagez une idée, une actualité, une blague ou lancez une discussion..."
-            className="w-full resize-none rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-[15px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+            className="mt-1.5 w-full resize-y rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
           />
-          <div className="mt-1.5 flex items-center justify-between text-xs text-slate-400">
-            <span>Lisible et rapide sur mobile</span>
-            <span className="tabular-nums">{content.length} / 1200</span>
-          </div>
         </div>
 
-        {/* Choix du sujet */}
-        <div>
-          <span className="block text-xs font-semibold text-slate-700">Sujet</span>
-          <div className="mt-2 flex flex-wrap gap-2">
-            {TOPICS.map((t) => {
-              const active = topic === t;
-              return (
-                <button
-                  key={t}
-                  type="button"
-                  onClick={() => setTopic(t)}
-                  className={`min-h-[40px] rounded-lg px-3.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                    active
-                      ? 'bg-blue-700 text-white'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                  }`}
-                >
-                  {t}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Image compressée optionnelle */}
-        <div className="space-y-3 border-t border-slate-100 pt-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-slate-700">
-              Média optionnel (image compressée ou lien vidéo externe)
-            </span>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              onChange={handleFileChange}
-              className="hidden"
-            />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={compressing}
-              className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-60"
-            >
-              {compressing ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <ImagePlus className="h-4 w-4 text-blue-700" />
-              )}
-              <span>{compressedImg ? "Changer d'image" : 'Ajouter une image'}</span>
-            </button>
-          </div>
-
-          {compressedImg && (
-            <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50">
-              <div className="relative">
-                <img
-                  src={compressedImg.dataUrl}
-                  alt="Aperçu de l'image compressée"
-                  className="aspect-[4/3] w-full object-cover"
-                />
-                <button
-                  type="button"
-                  onClick={() => setCompressedImg(null)}
-                  className="absolute right-2.5 top-2.5 flex h-9 w-9 items-center justify-center rounded-full bg-slate-900/75 text-white hover:bg-slate-900"
-                  aria-label="Retirer l'image"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs text-slate-600">
-                <span>
-                  Compressée automatiquement ({compressedImg.width}×{compressedImg.height} px)
-                </span>
-                <span className="tabular-nums font-semibold text-emerald-700">
-                  {formatKb(compressedImg.originalKb)} → {formatKb(compressedImg.compressedKb)}
-                  {compressedImg.savingsPercent > 0
-                    ? ` (-${compressedImg.savingsPercent} %)`
-                    : ''}
-                </span>
-              </div>
-            </div>
-          )}
-
-          {/* Lien vidéo externe */}
-          {!compressedImg && (
-            <div>
-              <label
-                htmlFor="video-url"
-                className="flex items-center gap-1.5 text-xs font-medium text-slate-600"
-              >
-                <Link2 className="h-3.5 w-3.5 text-slate-400" />
-                <span>Ou collez un lien vidéo externe (YouTube, Arte, Vimeo...)</span>
-              </label>
+        {/* Import média vidéo pour Short ou Vidéo longue */}
+        {(format === 'short' || format === 'video') && (
+          <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-800">
+                Source vidéo
+              </span>
               <input
-                id="video-url"
-                type="url"
-                value={videoUrl}
-                onChange={(e) => setVideoUrl(e.target.value)}
-                placeholder="https://www.youtube.com/watch?v=..."
-                className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+                ref={videoInputRef}
+                type="file"
+                accept="video/*"
+                onChange={handleVideoFile}
+                className="hidden"
               />
-              {parsedVideo && (
-                <p className="mt-1.5 text-xs font-medium text-blue-700">
-                  Lien reconnu : {parsedVideo.provider} ({parsedVideo.hostname}) — aucun fichier lourd stocké.
-                </p>
-              )}
-              {hasInvalidVideo && (
-                <p className="mt-1.5 text-xs font-medium text-rose-600">
-                  Utilisez un lien sécurisé commençant par https://
+              <button
+                type="button"
+                onClick={() => videoInputRef.current?.click()}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-blue-700 bg-white px-3 text-xs font-semibold text-blue-700 hover:bg-blue-50"
+              >
+                <Video className="h-4 w-4" />
+                <span>Choisir un fichier vidéo</span>
+              </button>
+            </div>
+
+            {localVideoName ? (
+              <div className="flex items-center justify-between gap-2 rounded-xl bg-white px-3 py-2 text-xs text-slate-700">
+                <span className="truncate font-medium">{localVideoName}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalVideoName(null);
+                    setVideoUrl(SAMPLE_VIDEO_OPTIONS[0].url);
+                  }}
+                  className="text-rose-600 hover:underline shrink-0"
+                >
+                  Retirer
+                </button>
+              </div>
+            ) : (
+              <div>
+                <label
+                  htmlFor="sample-video"
+                  className="block text-[11px] font-medium text-slate-600"
+                >
+                  Ou utiliser une vidéo d&apos;exemple libre de droits
+                </label>
+                <select
+                  id="sample-video"
+                  value={videoUrl}
+                  onChange={(e) => setVideoUrl(e.target.value)}
+                  className="mt-1 min-h-[42px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs text-slate-800 focus:border-blue-600 focus:outline-none"
+                >
+                  {SAMPLE_VIDEO_OPTIONS.map((opt) => (
+                    <option key={opt.url} value={opt.url}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {format === 'video' && (
+              <div>
+                <label
+                  htmlFor="video-duration"
+                  className="block text-[11px] font-medium text-slate-600"
+                >
+                  Durée affichée (ex. 06:45)
+                </label>
+                <input
+                  id="video-duration"
+                  type="text"
+                  value={duration}
+                  onChange={(e) => setDuration(e.target.value)}
+                  maxLength={8}
+                  className="mt-1 min-h-[40px] w-28 rounded-xl border border-slate-200 bg-white px-3 text-xs tabular-nums text-slate-900"
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Image / Miniature */}
+        <div>
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/*"
+            onChange={handleImageFile}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => imageInputRef.current?.click()}
+            disabled={processing}
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100"
+          >
+            <ImagePlus className="h-4 w-4 text-blue-700" />
+            <span>
+              {processing
+                ? 'Optimisation en cours...'
+                : format === 'post'
+                ? 'Ajouter une photo'
+                : 'Ajouter une miniature personnalisée'}
+            </span>
+          </button>
+
+          {imagePreview && (
+            <div className="relative mt-3 overflow-hidden rounded-2xl bg-slate-100">
+              <img
+                src={imagePreview}
+                alt="Aperçu avant publication"
+                className="max-h-64 w-full object-cover"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setImagePreview(null);
+                  setImageInfo(null);
+                }}
+                className="absolute right-2.5 top-2.5 flex h-9 w-9 items-center justify-center rounded-full bg-slate-950/70 text-white hover:bg-slate-950"
+                aria-label="Retirer l'image"
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
+              {imageInfo && (
+                <p className="px-3 py-1.5 text-[11px] font-medium text-slate-600">
+                  Image optimisée : {imageInfo}
                 </p>
               )}
             </div>
@@ -256,17 +396,24 @@ export const PublishView: React.FC<PublishViewProps> = ({
         </div>
 
         {error && (
-          <p className="rounded-xl bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700" role="alert">
+          <p
+            role="alert"
+            className="rounded-xl bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700"
+          >
             {error}
           </p>
         )}
 
         <button
           type="submit"
-          disabled={submitting || compressing || !content.trim()}
-          className="min-h-[48px] w-full rounded-xl bg-blue-700 px-5 text-sm font-semibold text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
+          disabled={processing}
+          className="inline-flex min-h-[48px] w-full items-center justify-center rounded-xl bg-blue-700 px-5 text-sm font-bold text-white transition-colors hover:bg-blue-800 disabled:opacity-60"
         >
-          {submitting ? 'Publication en cours...' : 'Publier'}
+          {format === 'post'
+            ? 'Publier maintenant'
+            : format === 'short'
+            ? 'Publier ce Short'
+            : 'Publier cette vidéo'}
         </button>
       </form>
     </div>

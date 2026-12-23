@@ -24,7 +24,7 @@ export const Avatar: React.FC<AvatarProps> = ({
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
   const validSrc = !imgFailed && isSafeImageUrl(src) ? (src as string) : null;
-  const tone = getAvatarTone(name || 'Trame');
+  const tone = getAvatarTone(name || 'AgoraSocial');
   const initials = getInitials(name || '?');
 
   if (validSrc) {
