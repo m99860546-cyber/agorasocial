@@ -11,9 +11,9 @@ interface CommentsDrawerProps {
   title?: string;
   comments: CommentItem[];
   profilesById: Record<string, Profile>;
-  currentUserId: string;
+  currentUserId: string | null;
   onClose: () => void;
-  onAddComment: (targetType: ContentKind, targetId: string, content: string) => void;
+  onAddComment: (targetType: ContentKind, targetId: string, content: string) => boolean;
   onDeleteComment: (commentId: string) => void;
   onOpenProfile: (profileId: string) => void;
 }
@@ -54,9 +54,11 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
     e.preventDefault();
     const cleaned = text.trim();
     if (!cleaned) return;
-    onAddComment(targetType, targetId, cleaned);
-    setText('');
-    inputRef.current?.focus();
+    const accepted = onAddComment(targetType, targetId, cleaned);
+    if (accepted) {
+      setText('');
+      inputRef.current?.focus();
+    }
   };
 
   return (
@@ -104,7 +106,7 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
             <ul className="space-y-4">
               {sortedComments.map((comment) => {
                 const author = profilesById[comment.user_id];
-                const isMine = comment.user_id === currentUserId;
+                const isMine = Boolean(currentUserId && comment.user_id === currentUserId);
                 return (
                   <li key={comment.id} className="flex items-start gap-3">
                     <button

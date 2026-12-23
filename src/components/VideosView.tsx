@@ -1,14 +1,15 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
   ChevronDown,
   ChevronUp,
-  Play,
+  Link2,
   Send,
   ThumbsDown,
   ThumbsUp,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import {
   CommentItem,
@@ -18,14 +19,19 @@ import {
   VideoCategory,
 } from '../types/social';
 import { formatCompactDateFr, formatViewsFr } from '../lib/date';
-import { isSafeImageUrl, isSafeVideoUrl } from '../lib/media';
+import {
+  getYouTubeEmbedUrl,
+  isLiveBlobUrl,
+  isSafeVideoUrl,
+} from '../lib/media';
 import { Avatar } from './Avatar';
+import { SafeImage } from './SafeImage';
 
 interface VideosViewProps {
   videos: LongVideo[];
   selectedVideoId: string | null;
   profilesById: Record<string, Profile>;
-  currentUserId: string;
+  currentUserId: string | null;
   followingIds: Set<string>;
   likedKeys: Set<string>;
   dislikedKeys: Set<string>;
@@ -37,9 +43,10 @@ interface VideosViewProps {
   onToggleLike: (videoId: string) => void;
   onToggleDislike: (videoId: string) => void;
   onToggleSave: (videoId: string) => void;
-  onAddComment: (videoId: string, content: string) => void;
+  onAddComment: (videoId: string, content: string) => boolean;
   onDeleteComment: (commentId: string) => void;
   onOpenProfile: (userId: string) => void;
+  onOpenPublish: (format: 'video', mode: 'upload' | 'youtube') => void;
 }
 
 export const VideosView: React.FC<VideosViewProps> = ({
@@ -61,16 +68,23 @@ export const VideosView: React.FC<VideosViewProps> = ({
   onAddComment,
   onDeleteComment,
   onOpenProfile,
+  onOpenPublish,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<VideoCategory>('Tout');
   const [descExpanded, setDescExpanded] = useState(false);
   const [commentText, setCommentText] = useState('');
-  const [videoError, setVideoError] = useState<string | null>(null);
+  const [videoErrorId, setVideoErrorId] = useState<string | null>(null);
 
   const selectedVideo = useMemo(
     () => videos.find((v) => v.id === selectedVideoId) || null,
     [videos, selectedVideoId]
   );
+
+  useEffect(() => {
+    if (selectedVideoId) {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [selectedVideoId]);
 
   const filteredVideos = useMemo(() => {
     if (selectedCategory === 'Tout') return videos;
@@ -89,71 +103,112 @@ export const VideosView: React.FC<VideosViewProps> = ({
     const isLiked = likedKeys.has(key);
     const isDisliked = dislikedKeys.has(key);
     const isSaved = savedKeys.has(key);
-    const isMe = selectedVideo.user_id === currentUserId;
+    const isMe = Boolean(currentUserId && selectedVideo.user_id === currentUserId);
     const isFollowing = followingIds.has(selectedVideo.user_id);
     const likesCount = likesCountByKey[key] || 0;
     const videoComments = comments
       .filter((c) => c.target_type === 'video' && c.target_id === selectedVideo.id)
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
     const upNext = videos.filter((v) => v.id !== selectedVideo.id);
-    const canPlay = videoError !== selectedVideo.id && isSafeVideoUrl(selectedVideo.video_url);
-    const safeThumb = isSafeImageUrl(selectedVideo.thumbnail_url)
-      ? selectedVideo.thumbnail_url
-      : undefined;
+
+    const youtubeEmbedUrl = selectedVideo.youtube_id
+      ? getYouTubeEmbedUrl(selectedVideo.youtube_id)
+      : null;
+
+    const isExpiredLocalBlob =
+      !youtubeEmbedUrl &&
+      Boolean(
+        (selectedVideo.is_local_video || selectedVideo.video_url.startsWith('blob:')) &&
+          !isLiveBlobUrl(selectedVideo.video_url)
+      );
+
+    const canPlayHtml5 =
+      !youtubeEmbedUrl &&
+      !isExpiredLocalBlob &&
+      videoErrorId !== selectedVideo.id &&
+      selectedVideo.video_url.length > 0 &&
+      isSafeVideoUrl(selectedVideo.video_url);
 
     const handleSubmitComment = (e: React.FormEvent) => {
       e.preventDefault();
       const cleaned = commentText.trim();
       if (!cleaned) return;
-      onAddComment(selectedVideo.id, cleaned);
-      setCommentText('');
+      const accepted = onAddComment(selectedVideo.id, cleaned);
+      if (accepted) {
+        setCommentText('');
+      }
     };
 
     return (
-      <div className="bg-white pb-6">
-        <div className="px-4 py-2.5 sm:px-0">
+      <div className="scroll-mt-20 bg-white pb-6 pt-1 lg:scroll-mt-6">
+        <div className="scroll-mt-20 px-4 py-2.5 sm:px-0">
           <button
             type="button"
             onClick={() => {
               setDescExpanded(false);
-              setVideoError(null);
+              setVideoErrorId(null);
               onSelectVideo(null);
             }}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-slate-700 hover:bg-slate-100"
+            className="inline-flex min-h-[40px] scroll-mt-20 items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-slate-700 hover:bg-slate-100"
           >
             <ArrowLeft className="h-4 w-4" />
             <span>Retour aux vidéos</span>
           </button>
         </div>
 
-        {/* Lecteur 16:9 */}
+        {/* Lecteur 16:9 (YouTube nocookie iframe, <video controls> local, ou lecteur interactif miniature) */}
         <div className="relative aspect-video w-full overflow-hidden bg-slate-950 sm:rounded-2xl">
-          {canPlay ? (
+          {youtubeEmbedUrl ? (
+            <iframe
+              key={selectedVideo.id}
+              src={youtubeEmbedUrl}
+              title={selectedVideo.title}
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              allowFullScreen
+              className="h-full w-full border-0"
+            />
+          ) : canPlayHtml5 ? (
             <video
               key={selectedVideo.id}
               src={selectedVideo.video_url}
-              poster={safeThumb}
+              poster={selectedVideo.thumbnail_url || undefined}
               controls
               playsInline
-              onError={() => setVideoError(selectedVideo.id)}
+              onError={() => setVideoErrorId(selectedVideo.id)}
               className="h-full w-full object-contain"
             />
           ) : (
             <div className="relative flex h-full w-full items-center justify-center">
-              {safeThumb && (
-                <img
-                  src={safeThumb}
-                  alt={selectedVideo.title}
-                  className="h-full w-full object-cover opacity-65"
-                />
-              )}
-              <div className="absolute inset-0 flex flex-col items-center justify-center px-6 text-center text-white">
-                <span className="mb-2 flex h-12 w-12 items-center justify-center rounded-full bg-white/20 backdrop-blur-sm">
-                  <Play className="ml-0.5 h-6 w-6 fill-current" />
-                </span>
-                <p className="text-sm font-semibold">
-                  Flux vidéo temporairement inaccessible hors ligne
+              <SafeImage
+                src={selectedVideo.thumbnail_url}
+                alt={selectedVideo.title}
+                className="h-full w-full object-cover opacity-50"
+                fallbackClassName="h-full w-full bg-slate-900"
+              />
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/50 px-5 text-center text-white backdrop-blur-[2px]">
+                <p className="max-w-md text-sm font-semibold">
+                  {isExpiredLocalBlob
+                    ? "Ce fichier vidéo local n'est plus disponible après le rechargement de la page."
+                    : 'Ajoutez une source vidéo pour lancer la lecture.'}
                 </p>
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => onOpenPublish('video', 'upload')}
+                    className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-blue-700 px-4 text-xs font-bold text-white hover:bg-blue-800"
+                  >
+                    <Upload className="h-4 w-4" />
+                    <span>Importer une vidéo</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenPublish('video', 'youtube')}
+                    className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-white px-4 text-xs font-bold text-slate-900 hover:bg-slate-100"
+                  >
+                    <Link2 className="h-4 w-4 text-blue-700" />
+                    <span>Coller un lien YouTube</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -302,7 +357,7 @@ export const VideosView: React.FC<VideosViewProps> = ({
             <ul className="mt-4 space-y-3.5">
               {videoComments.map((cmt) => {
                 const cmtAuthor = profilesById[cmt.user_id];
-                const isMine = cmt.user_id === currentUserId;
+                const isMine = Boolean(currentUserId && cmt.user_id === currentUserId);
                 return (
                   <li key={cmt.id} className="flex items-start gap-2.5">
                     <Avatar
@@ -352,21 +407,20 @@ export const VideosView: React.FC<VideosViewProps> = ({
                       type="button"
                       onClick={() => {
                         setDescExpanded(false);
-                        setVideoError(null);
+                        setVideoErrorId(null);
                         onSelectVideo(vid.id);
                         window.scrollTo({ top: 0, behavior: 'smooth' });
                       }}
                       className="flex w-full items-start gap-3 text-left transition-opacity hover:opacity-90"
                     >
                       <div className="relative aspect-video w-36 shrink-0 overflow-hidden rounded-xl bg-slate-200">
-                        {isSafeImageUrl(vid.thumbnail_url) && (
-                          <img
-                            src={vid.thumbnail_url}
-                            alt={vid.title}
-                            loading="lazy"
-                            className="h-full w-full object-cover"
-                          />
-                        )}
+                        <SafeImage
+                          src={vid.thumbnail_url}
+                          alt={vid.title}
+                          className={`aspect-video h-full w-full object-cover ${
+                            vid.youtube_id === 'R6MlUcmOul8' ? 'scale-[1.32]' : ''
+                          }`}
+                        />
                         <span className="absolute bottom-1.5 right-1.5 rounded bg-slate-950/85 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-white">
                           {vid.duration}
                         </span>
@@ -432,20 +486,21 @@ export const VideosView: React.FC<VideosViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setVideoError(null);
+                    setVideoErrorId(null);
                     onSelectVideo(vid.id);
                   }}
                   className="block w-full text-left"
                 >
                   <div className="relative aspect-video w-full overflow-hidden rounded-2xl bg-slate-200">
-                    {isSafeImageUrl(vid.thumbnail_url) && (
-                      <img
-                        src={vid.thumbnail_url}
-                        alt={vid.title}
-                        loading="lazy"
-                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                      />
-                    )}
+                    <SafeImage
+                      src={vid.thumbnail_url}
+                      alt={vid.title}
+                      className={`aspect-video h-full w-full object-cover transition-transform duration-300 ${
+                        vid.youtube_id === 'R6MlUcmOul8'
+                          ? 'scale-[1.32] group-hover:scale-[1.36]'
+                          : 'group-hover:scale-[1.03]'
+                      }`}
+                    />
                     <span className="absolute bottom-2 right-2 rounded-md bg-slate-950/85 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-white">
                       {vid.duration}
                     </span>
@@ -466,7 +521,7 @@ export const VideosView: React.FC<VideosViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setVideoError(null);
+                      setVideoErrorId(null);
                       onSelectVideo(vid.id);
                     }}
                     className="min-w-0 flex-1 text-left"

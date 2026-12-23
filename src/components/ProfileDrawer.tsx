@@ -2,15 +2,15 @@ import React, { useEffect } from 'react';
 import { Film, Play, X } from 'lucide-react';
 import { FeedPost, LongVideo, Profile, ShortItem } from '../types/social';
 import { formatCompactDateFr, formatViewsFr } from '../lib/date';
-import { isSafeImageUrl } from '../lib/media';
 import { Avatar } from './Avatar';
+import { SafeImage } from './SafeImage';
 
 interface ProfileDrawerProps {
   profile: Profile | null;
   posts: FeedPost[];
   shorts: ShortItem[];
   videos: LongVideo[];
-  currentUserId: string;
+  currentUserId: string | null;
   isFollowing: boolean;
   followersCount: number;
   followingCount: number;
@@ -144,13 +144,11 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                     className="flex w-full items-center gap-3 rounded-xl p-1.5 text-left hover:bg-slate-50"
                   >
                     <div className="relative h-14 w-24 shrink-0 overflow-hidden rounded-lg bg-slate-200">
-                      {isSafeImageUrl(vid.thumbnail_url) && (
-                        <img
-                          src={vid.thumbnail_url}
-                          alt={vid.title}
-                          className="h-full w-full object-cover"
-                        />
-                      )}
+                      <SafeImage
+                        src={vid.thumbnail_url}
+                        alt={vid.title}
+                        className="h-full w-full object-cover"
+                      />
                     </div>
                     <div className="min-w-0 flex-1">
                       <p className="line-clamp-2 text-xs font-semibold text-slate-900">
@@ -183,13 +181,12 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                     }}
                     className="relative aspect-[9/14] overflow-hidden rounded-xl bg-slate-900 text-left"
                   >
-                    {isSafeImageUrl(short.poster_url) && (
-                      <img
-                        src={short.poster_url}
-                        alt={short.caption}
-                        className="h-full w-full object-cover"
-                      />
-                    )}
+                    <SafeImage
+                      src={short.poster_url}
+                      alt={short.caption}
+                      className="h-full w-full object-cover"
+                      fallbackClassName="h-full w-full bg-slate-800 text-slate-400"
+                    />
                   </button>
                 ))}
               </div>

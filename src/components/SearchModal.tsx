@@ -9,8 +9,8 @@ import {
   ShortItem,
 } from '../types/social';
 import { formatCompactDateFr, formatViewsFr } from '../lib/date';
-import { isSafeImageUrl } from '../lib/media';
 import { Avatar } from './Avatar';
+import { SafeImage } from './SafeImage';
 
 interface SearchModalProps {
   open: boolean;
@@ -18,7 +18,7 @@ interface SearchModalProps {
   posts: FeedPost[];
   shorts: ShortItem[];
   videos: LongVideo[];
-  currentUserId: string;
+  currentUserId: string | null;
   followingIds: Set<string>;
   onClose: () => void;
   onToggleFollow: (targetUserId: string) => void;
@@ -280,13 +280,11 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                           className="flex w-full items-center gap-3 rounded-xl p-1.5 text-left transition-colors hover:bg-slate-50"
                         >
                           <div className="relative h-16 w-28 shrink-0 overflow-hidden rounded-lg bg-slate-200">
-                            {isSafeImageUrl(vid.thumbnail_url) && (
-                              <img
-                                src={vid.thumbnail_url}
-                                alt={vid.title}
-                                className="h-full w-full object-cover"
-                              />
-                            )}
+                            <SafeImage
+                              src={vid.thumbnail_url}
+                              alt={vid.title}
+                              className="h-full w-full object-cover"
+                            />
                             <span className="absolute bottom-1 right-1 rounded bg-slate-950/80 px-1 py-0.5 text-[10px] font-semibold tabular-nums text-white">
                               {vid.duration}
                             </span>
@@ -325,13 +323,12 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                           }}
                           className="group relative aspect-[9/14] overflow-hidden rounded-xl bg-slate-900 text-left"
                         >
-                          {isSafeImageUrl(short.poster_url) && (
-                            <img
-                              src={short.poster_url}
-                              alt={short.caption}
-                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                            />
-                          )}
+                          <SafeImage
+                            src={short.poster_url}
+                            alt={short.caption}
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                            fallbackClassName="h-full w-full bg-slate-800 text-slate-400"
+                          />
                           <div className="absolute inset-0 bg-gradient-to-t from-slate-950/80 via-transparent to-transparent" />
                           <div className="absolute bottom-2 left-2 right-2">
                             <p className="line-clamp-2 text-xs font-semibold text-white">

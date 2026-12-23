@@ -93,7 +93,9 @@ export interface ShortItem {
   caption: string;
   category: PostCategory;
   video_url: string;
+  youtube_id?: string | null;
   poster_url: string;
+  is_local_video?: boolean;
   shares_count: number;
   created_at: string;
 }
@@ -105,10 +107,22 @@ export interface LongVideo {
   description: string;
   category: Exclude<VideoCategory, 'Tout'>;
   video_url: string;
+  youtube_id?: string | null;
+  is_local_video?: boolean;
   thumbnail_url: string;
   duration: string;
   views_count: number;
   is_trending?: boolean;
+  created_at: string;
+}
+
+export interface LocalAccount {
+  id: string;
+  profile_id: string;
+  email: string;
+  username: string;
+  password_hash: string;
+  password_salt: string;
   created_at: string;
 }
 
@@ -151,7 +165,8 @@ export interface Report {
 }
 
 export interface AgoraState {
-  currentUserId: string;
+  currentUserId: string | null;
+  accounts: LocalAccount[];
   profiles: Profile[];
   posts: FeedPost[];
   shorts: ShortItem[];
@@ -167,21 +182,30 @@ export interface AgoraState {
   payments: PaymentRecord[];
 }
 
-export const SAMPLE_VIDEO_OPTIONS = [
+export const SAMPLE_YOUTUBE_OPTIONS = [
   {
-    label: 'Balade urbaine (libre de droits)',
-    url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerJoyrides.mp4',
+    label: 'Big Buck Bunny — Blender (YouTube)',
+    id: 'aqz-KE-bpKQ',
+    url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
   },
   {
-    label: 'Atmosphère cinéma (libre de droits)',
-    url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4',
+    label: 'Coffee Run — Blender Studio (YouTube)',
+    id: 'PVGeM40dABA',
+    url: 'https://www.youtube.com/watch?v=PVGeM40dABA',
   },
   {
-    label: 'Évasion nature (libre de droits)',
-    url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4',
+    label: 'Sintel — Blender (YouTube)',
+    id: 'eRsGyueVLvQ',
+    url: 'https://www.youtube.com/watch?v=eRsGyueVLvQ',
   },
   {
-    label: 'Court-métrage animation (libre de droits)',
-    url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4',
+    label: 'Elephants Dream — Blender (YouTube)',
+    id: 'TLkA0RELQ1g',
+    url: 'https://www.youtube.com/watch?v=TLkA0RELQ1g',
+  },
+  {
+    label: 'Tears of Steel — Blender (YouTube)',
+    id: 'R6MlUcmOul8',
+    url: 'https://www.youtube.com/watch?v=R6MlUcmOul8',
   },
 ] as const;

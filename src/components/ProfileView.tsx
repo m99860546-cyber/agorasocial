@@ -1,12 +1,17 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Bookmark,
   Camera,
   Check,
   Edit3,
   Film,
   Grid,
+  LogIn,
+  LogOut,
   Play,
+  PlusSquare,
+  UserPlus,
   Wallet,
   X,
 } from 'lucide-react';
@@ -16,16 +21,22 @@ import {
   PaymentRecord,
   Profile,
   ProfileSubTab,
+  PublishFormat,
   ShortItem,
 } from '../types/social';
 import { formatViewsFr } from '../lib/date';
-import { compressImageFile, isSafeImageUrl } from '../lib/media';
+import { compressImageFile } from '../lib/media';
+import { isSupabaseConfigured } from '../lib/supabase';
 import { Avatar } from './Avatar';
 import { PaymentPanel } from './PaymentPanel';
 import { PWAInstallButton } from './PWAInstallButton';
+import { SafeImage } from './SafeImage';
 
 interface ProfileViewProps {
-  profile: Profile;
+  profile: Profile | null;
+  sessionEmail?: string | null;
+  profileError?: string | null;
+  onDismissProfileError?: () => void;
   posts: FeedPost[];
   shorts: ShortItem[];
   videos: LongVideo[];
@@ -33,7 +44,12 @@ interface ProfileViewProps {
   followersCount: number;
   followingCount: number;
   payments: PaymentRecord[];
-  onUpdateProfile: (patch: Partial<Pick<Profile, 'display_name' | 'username' | 'bio' | 'avatar_url'>>) => void;
+  onOpenAuth: (mode: 'login' | 'register') => void;
+  onLogout: () => void;
+  onOpenPublish: (format: PublishFormat) => void;
+  onUpdateProfile: (
+    patch: Partial<Pick<Profile, 'display_name' | 'username' | 'bio' | 'avatar_url'>>
+  ) => void;
   onInitiatePayment: (params: { purpose: string; amount: number }) => Promise<PaymentRecord>;
   onSelectPost: (postId: string) => void;
   onSelectShort: (shortId: string) => void;
@@ -42,6 +58,9 @@ interface ProfileViewProps {
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
   profile,
+  sessionEmail,
+  profileError,
+  onDismissProfileError,
   posts,
   shorts,
   videos,
@@ -49,6 +68,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   followersCount,
   followingCount,
   payments,
+  onOpenAuth,
+  onLogout,
+  onOpenPublish,
   onUpdateProfile,
   onInitiatePayment,
   onSelectPost,
@@ -57,21 +79,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<ProfileSubTab>('posts');
   const [editing, setEditing] = useState(false);
-  const [draftName, setDraftName] = useState(profile.display_name);
-  const [draftBio, setDraftBio] = useState(profile.bio);
+  const [draftName, setDraftName] = useState(profile?.display_name || '');
+  const [draftBio, setDraftBio] = useState(profile?.bio || '');
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
   const myPosts = useMemo(
-    () => posts.filter((p) => p.user_id === profile.id),
-    [posts, profile.id]
+    () => (profile ? posts.filter((p) => p.user_id === profile.id) : []),
+    [posts, profile]
   );
   const myShorts = useMemo(
-    () => shorts.filter((s) => s.user_id === profile.id),
-    [shorts, profile.id]
+    () => (profile ? shorts.filter((s) => s.user_id === profile.id) : []),
+    [shorts, profile]
   );
   const myVideos = useMemo(
-    () => videos.filter((v) => v.user_id === profile.id),
-    [videos, profile.id]
+    () => (profile ? videos.filter((v) => v.user_id === profile.id) : []),
+    [videos, profile]
   );
 
   const savedItems = useMemo(() => {
@@ -80,6 +102,55 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     const v = videos.filter((item) => savedKeys.has(`video:${item.id}`));
     return { posts: p, shorts: s, videos: v };
   }, [posts, shorts, videos, savedKeys]);
+
+  // Vue visiteur non connecté
+  if (!profile) {
+    return (
+      <div className="bg-white px-4 py-10 sm:px-6">
+        <div className="mx-auto max-w-md rounded-3xl border border-slate-200 bg-slate-50/70 p-6 text-center">
+          <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-700 font-display text-2xl font-extrabold text-white shadow-sm">
+            A
+          </span>
+          <h1 className="mt-4 font-display text-xl font-bold text-slate-900">
+            Rejoignez AgoraSocial
+          </h1>
+          <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
+            Créez votre profil personnel pour publier vos posts, Shorts et vidéos,
+            commenter, enregistrer vos favoris et suivre vos comptes préférés.
+          </p>
+
+          <div className="mt-6 space-y-2.5">
+            <button
+              type="button"
+              onClick={() => onOpenAuth('register')}
+              className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-blue-700 px-4 text-sm font-bold text-white transition-colors hover:bg-blue-800"
+            >
+              <UserPlus className="h-4 w-4" />
+              <span>Créer un compte</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenAuth('login')}
+              className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-blue-700 bg-white px-4 text-sm font-semibold text-blue-700 transition-colors hover:bg-blue-50"
+            >
+              <LogIn className="h-4 w-4" />
+              <span>Se connecter</span>
+            </button>
+          </div>
+
+          <p className="mt-4 text-[11px] text-slate-500">
+            {isSupabaseConfigured
+              ? 'Connexion sécurisée via Supabase : vos publications sont partagées entre appareils.'
+              : 'Mode secours local : ajoutez vos variables Supabase pour synchroniser les comptes.'}
+          </p>
+        </div>
+
+        <div className="mx-auto mt-6 max-w-md">
+          <PWAInstallButton />
+        </div>
+      </div>
+    );
+  }
 
   const totalPublications = myPosts.length + myShorts.length + myVideos.length;
   const totalSaved =
@@ -96,6 +167,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       onUpdateProfile({ avatar_url: compressed.dataUrl });
     } catch {
       // Ignore invalid image silently
+    } finally {
+      e.target.value = '';
     }
   };
 
@@ -110,6 +183,27 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   return (
     <div className="bg-white pb-8">
+      {/* Bandeau discret si la lecture complète du profil a échoué */}
+      {profileError && (
+        <div
+          role="alert"
+          className="mx-4 mt-4 flex items-start gap-2.5 rounded-2xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs text-amber-900 sm:mx-5"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+          <p className="min-w-0 flex-1 leading-relaxed">{profileError}</p>
+          {onDismissProfileError && (
+            <button
+              type="button"
+              onClick={onDismissProfileError}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-amber-700 hover:bg-amber-100"
+              aria-label="Fermer l'alerte"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
       {/* En-tête du profil */}
       <div className="px-4 pt-5 sm:px-5">
         <div className="flex items-start gap-4">
@@ -141,6 +235,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               {profile.display_name}
             </h1>
             <p className="truncate text-sm text-slate-500">@{profile.username}</p>
+            {sessionEmail && (
+              <p className="truncate text-xs text-slate-400">{sessionEmail}</p>
+            )}
             <div className="mt-3 flex flex-wrap gap-2">
               <button
                 type="button"
@@ -149,10 +246,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   setDraftBio(profile.bio);
                   setEditing((v) => !v);
                 }}
-                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50"
               >
                 {editing ? <X className="h-3.5 w-3.5" /> : <Edit3 className="h-3.5 w-3.5" />}
-                <span>{editing ? 'Annuler' : 'Modifier le profil'}</span>
+                <span>{editing ? 'Annuler' : 'Modifier'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onLogout}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 hover:bg-rose-50 hover:border-rose-200 hover:text-rose-700"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Se déconnecter</span>
               </button>
               <PWAInstallButton compact />
             </div>
@@ -254,9 +359,25 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       <div className="px-4 py-4 sm:px-5">
         {subTab === 'posts' &&
           (myPosts.length === 0 ? (
-            <p className="py-8 text-center text-sm text-slate-500">
-              Vous n&apos;avez pas encore publié de post. Utilisez l&apos;onglet Publier !
-            </p>
+            <div className="flex flex-col items-center justify-center py-10 text-center">
+              <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400">
+                <Grid className="h-5 w-5" />
+              </span>
+              <p className="mt-3 text-sm font-semibold text-slate-800">
+                Aucun post publié pour le moment.
+              </p>
+              <p className="mt-1 max-w-xs text-xs text-slate-500">
+                Partagez une idée, une photo ou une discussion avec la communauté.
+              </p>
+              <button
+                type="button"
+                onClick={() => onOpenPublish('post')}
+                className="mt-4 inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-blue-700 px-4 text-xs font-bold text-white transition-colors hover:bg-blue-800"
+              >
+                <PlusSquare className="h-4 w-4" />
+                <span>Publier</span>
+              </button>
+            </div>
           ) : (
             <div className="space-y-3">
               {myPosts.map((post) => (
@@ -277,9 +398,25 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
         {subTab === 'shorts' &&
           (myShorts.length === 0 ? (
-            <p className="py-8 text-center text-sm text-slate-500">
-              Aucun Short publié pour le moment.
-            </p>
+            <div className="flex flex-col items-center justify-center py-10 text-center">
+              <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400">
+                <Film className="h-5 w-5" />
+              </span>
+              <p className="mt-3 text-sm font-semibold text-slate-800">
+                Aucun Short publié pour le moment.
+              </p>
+              <p className="mt-1 max-w-xs text-xs text-slate-500">
+                Ajoutez une vidéo courte 9:16 ou un lien YouTube.
+              </p>
+              <button
+                type="button"
+                onClick={() => onOpenPublish('short')}
+                className="mt-4 inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-blue-700 px-4 text-xs font-bold text-white transition-colors hover:bg-blue-800"
+              >
+                <PlusSquare className="h-4 w-4" />
+                <span>Publier</span>
+              </button>
+            </div>
           ) : (
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
               {myShorts.map((short) => (
@@ -289,13 +426,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   onClick={() => onSelectShort(short.id)}
                   className="relative aspect-[9/14] overflow-hidden rounded-xl bg-slate-900 text-left"
                 >
-                  {isSafeImageUrl(short.poster_url) && (
-                    <img
-                      src={short.poster_url}
-                      alt={short.caption}
-                      className="h-full w-full object-cover"
-                    />
-                  )}
+                  <SafeImage
+                    src={short.poster_url}
+                    alt={short.caption}
+                    className="h-full w-full object-cover"
+                    fallbackClassName="h-full w-full bg-slate-800 text-slate-400"
+                  />
                   <div className="absolute inset-0 bg-gradient-to-t from-slate-950/75 via-transparent to-transparent" />
                   <p className="absolute bottom-2 left-2 right-2 line-clamp-2 text-xs font-semibold text-white">
                     {short.caption}
@@ -307,9 +443,25 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
         {subTab === 'videos' &&
           (myVideos.length === 0 ? (
-            <p className="py-8 text-center text-sm text-slate-500">
-              Aucune vidéo longue publiée pour le moment.
-            </p>
+            <div className="flex flex-col items-center justify-center py-10 text-center">
+              <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400">
+                <Play className="h-5 w-5" />
+              </span>
+              <p className="mt-3 text-sm font-semibold text-slate-800">
+                Aucune vidéo publiée pour le moment.
+              </p>
+              <p className="mt-1 max-w-xs text-xs text-slate-500">
+                Partagez une vidéo longue 16:9 depuis votre appareil ou YouTube.
+              </p>
+              <button
+                type="button"
+                onClick={() => onOpenPublish('video')}
+                className="mt-4 inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-blue-700 px-4 text-xs font-bold text-white transition-colors hover:bg-blue-800"
+              >
+                <PlusSquare className="h-4 w-4" />
+                <span>Publier</span>
+              </button>
+            </div>
           ) : (
             <div className="space-y-3">
               {myVideos.map((vid) => (
@@ -320,13 +472,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   className="flex w-full items-center gap-3 rounded-xl p-1.5 text-left hover:bg-slate-50"
                 >
                   <div className="relative h-16 w-28 shrink-0 overflow-hidden rounded-lg bg-slate-200">
-                    {isSafeImageUrl(vid.thumbnail_url) && (
-                      <img
-                        src={vid.thumbnail_url}
-                        alt={vid.title}
-                        className="h-full w-full object-cover"
-                      />
-                    )}
+                    <SafeImage
+                      src={vid.thumbnail_url}
+                      alt={vid.title}
+                      className="aspect-video h-full w-full object-cover"
+                    />
                     <span className="absolute bottom-1 right-1 rounded bg-slate-950/80 px-1 py-0.5 text-[10px] font-semibold text-white">
                       {vid.duration}
                     </span>
@@ -344,9 +494,25 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
         {subTab === 'saved' &&
           (totalSaved === 0 ? (
-            <p className="py-8 text-center text-sm text-slate-500">
-              Aucun élément enregistré pour le moment.
-            </p>
+            <div className="flex flex-col items-center justify-center py-10 text-center">
+              <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400">
+                <Bookmark className="h-5 w-5" />
+              </span>
+              <p className="mt-3 text-sm font-semibold text-slate-800">
+                Aucun contenu enregistré pour le moment.
+              </p>
+              <p className="mt-1 max-w-xs text-xs text-slate-500">
+                Gardez vos posts, Shorts et vidéos préférés ou créez une publication.
+              </p>
+              <button
+                type="button"
+                onClick={() => onOpenPublish('post')}
+                className="mt-4 inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-blue-700 px-4 text-xs font-bold text-white transition-colors hover:bg-blue-800"
+              >
+                <PlusSquare className="h-4 w-4" />
+                <span>Publier</span>
+              </button>
+            </div>
           ) : (
             <div className="space-y-3">
               {savedItems.videos.map((vid) => (
@@ -357,13 +523,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   className="flex w-full items-center gap-3 rounded-xl border border-slate-100 bg-slate-50 p-2 text-left hover:bg-slate-100"
                 >
                   <div className="relative h-14 w-24 shrink-0 overflow-hidden rounded-lg bg-slate-200">
-                    {isSafeImageUrl(vid.thumbnail_url) && (
-                      <img
-                        src={vid.thumbnail_url}
-                        alt={vid.title}
-                        className="h-full w-full object-cover"
-                      />
-                    )}
+                    <SafeImage
+                      src={vid.thumbnail_url}
+                      alt={vid.title}
+                      className="h-full w-full object-cover"
+                    />
                   </div>
                   <div className="min-w-0 flex-1">
                     <span className="text-[11px] font-semibold text-blue-700">Vidéo</span>
@@ -381,13 +545,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   className="flex w-full items-center gap-3 rounded-xl border border-slate-100 bg-slate-50 p-2 text-left hover:bg-slate-100"
                 >
                   <div className="h-14 w-10 shrink-0 overflow-hidden rounded-lg bg-slate-900">
-                    {isSafeImageUrl(short.poster_url) && (
-                      <img
-                        src={short.poster_url}
-                        alt={short.caption}
-                        className="h-full w-full object-cover"
-                      />
-                    )}
+                    <SafeImage
+                      src={short.poster_url}
+                      alt={short.caption}
+                      className="h-full w-full object-cover"
+                      fallbackClassName="h-full w-full bg-slate-800 text-slate-400"
+                    />
                   </div>
                   <div className="min-w-0 flex-1">
                     <span className="text-[11px] font-semibold text-blue-700">Short</span>

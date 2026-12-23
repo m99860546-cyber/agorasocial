@@ -13,11 +13,12 @@ import { FeedPost, Profile } from '../types/social';
 import { formatCompactDateFr } from '../lib/date';
 import { isSafeImageUrl } from '../lib/media';
 import { Avatar } from './Avatar';
+import { SafeImage } from './SafeImage';
 
 interface PostCardProps {
   post: FeedPost;
   author?: Profile;
-  currentUserId: string;
+  currentUserId: string | null;
   isFollowing: boolean;
   isLiked: boolean;
   isSaved: boolean;
@@ -59,16 +60,40 @@ export const PostCard: React.FC<PostCardProps> = ({
 }) => {
   const [expanded, setExpanded] = useState(false);
   const [justLiked, setJustLiked] = useState(false);
-  const [imageError, setImageError] = useState(false);
 
-  const isMe = post.user_id === currentUserId;
+function getTruncatedText(raw: string, maxChars = 200): {
+  text: string;
+  truncated: boolean;
+} {
+  const normalized = raw.trim();
+  const lines = normalized.split('\n');
+  const needsTruncate = normalized.length > maxChars || lines.length > 4;
+  if (!needsTruncate) {
+    return { text: normalized, truncated: false };
+  }
+
+  let cut = normalized;
+  if (lines.length > 4) {
+    cut = lines.slice(0, 4).join('\n');
+  }
+  if (cut.length > maxChars) {
+    const slice = cut.slice(0, maxChars);
+    const lastSpace = slice.lastIndexOf(' ');
+    cut = lastSpace > 120 ? slice.slice(0, lastSpace) : slice;
+  }
+
+  // Supprime toute ponctuation de fin pour éviter les doubles ou quadruples points avant "…"
+  cut = cut.replace(/[\s.,;:!?…]+$/g, '');
+  return { text: `${cut}…`, truncated: true };
+}
+
+  const isMe = Boolean(currentUserId && post.user_id === currentUserId);
   const authorName = author?.display_name || author?.username || 'Membre';
   const authorHandle = author?.username || 'membre';
-  const showSeeMore =
-    post.content.length > 220 || post.content.split('\n').length > 4;
-  const hasPhoto = !imageError && isSafeImageUrl(post.image_url);
-  const hasVideoPreview =
-    post.video_preview && isSafeImageUrl(post.video_preview.thumbnail_url);
+  const truncatedData = getTruncatedText(post.content);
+  const showSeeMore = truncatedData.truncated;
+  const hasPhoto = Boolean(post.image_url && isSafeImageUrl(post.image_url));
+  const hasVideoPreview = Boolean(post.video_preview);
 
   const handleLike = () => {
     onToggleLike(post.id);
@@ -143,12 +168,8 @@ export const PostCard: React.FC<PostCardProps> = ({
 
       {/* Texte de la publication */}
       <div className="mt-3">
-        <p
-          className={`whitespace-pre-line text-[15px] leading-relaxed text-slate-800 ${
-            !expanded && showSeeMore ? 'line-clamp-4' : ''
-          }`}
-        >
-          {post.content}
+        <p className="whitespace-pre-line text-[15px] leading-relaxed text-slate-800">
+          {expanded || !showSeeMore ? post.content : truncatedData.text}
         </p>
         {showSeeMore && (
           <button
@@ -164,12 +185,12 @@ export const PostCard: React.FC<PostCardProps> = ({
       {/* Photo */}
       {hasPhoto && (
         <div className="mt-3 overflow-hidden rounded-2xl bg-slate-100">
-          <img
-            src={post.image_url as string}
+          <SafeImage
+            src={post.image_url}
             alt={`Illustration de ${authorName}`}
-            loading="lazy"
-            onError={() => setImageError(true)}
             className="max-h-[460px] w-full object-cover"
+            fallbackClassName="h-52 w-full bg-slate-100"
+            fallbackLabel="Image indisponible"
           />
         </div>
       )}
@@ -184,11 +205,11 @@ export const PostCard: React.FC<PostCardProps> = ({
           className="group relative mt-3 flex w-full items-center gap-3 overflow-hidden rounded-2xl border border-slate-200 bg-slate-50 p-2 text-left transition-colors hover:bg-slate-100"
         >
           <div className="relative h-20 w-32 shrink-0 overflow-hidden rounded-xl bg-slate-900">
-            <img
+            <SafeImage
               src={post.video_preview.thumbnail_url}
               alt={post.video_preview.title}
-              loading="lazy"
               className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+              fallbackClassName="h-full w-full bg-slate-800 text-slate-400"
             />
             <span className="absolute inset-0 flex items-center justify-center bg-slate-950/30">
               <span className="flex h-8 w-8 items-center justify-center rounded-full bg-white/95 text-blue-700 shadow">

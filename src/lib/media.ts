@@ -40,6 +40,89 @@ export function isSafeVideoUrl(raw: string | null | undefined): boolean {
   }
 }
 
+export function extractYouTubeId(raw: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  let parsed: URL;
+  try {
+    const withProtocol = /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : `https://${trimmed}`;
+    parsed = new URL(withProtocol);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null;
+  }
+
+  const host = parsed.hostname.replace(/^(www\.|m\.)/i, '').toLowerCase();
+  const ID_RE = /^[a-zA-Z0-9_-]{11}$/;
+
+  if (host === 'youtu.be') {
+    const candidate = parsed.pathname.slice(1).split('/')[0];
+    return ID_RE.test(candidate) ? candidate : null;
+  }
+
+  if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+    const vParam = parsed.searchParams.get('v');
+    if (vParam && ID_RE.test(vParam)) return vParam;
+
+    const match = parsed.pathname.match(/^\/(shorts|embed|live)\/([a-zA-Z0-9_-]{11})(?:\/|$)/);
+    if (match && ID_RE.test(match[2])) return match[2];
+  }
+
+  return null;
+}
+
+export function getYouTubeEmbedUrl(
+  videoId: string,
+  options: { autoplay?: boolean } = {}
+): string | null {
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
+  const params = new URLSearchParams({
+    rel: '0',
+    playsinline: '1',
+  });
+  if (options.autoplay) {
+    params.set('autoplay', '1');
+  }
+  return `https://www.youtube-nocookie.com/embed/${videoId}?${params.toString()}`;
+}
+
+export function getYouTubeThumbnailUrl(videoId: string): string | null {
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
+  return `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+}
+
+// Suivi en mémoire des URL temporaires (URL.createObjectURL) actives dans la session courante
+const activeSessionBlobUrls = new Set<string>();
+
+export function registerSessionBlobUrl(url: string): void {
+  if (url.startsWith('blob:')) {
+    activeSessionBlobUrls.add(url);
+  }
+}
+
+export function revokeSessionBlobUrl(url: string | null | undefined): void {
+  if (!url || !url.startsWith('blob:')) return;
+  activeSessionBlobUrls.delete(url);
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+    // Ignorer si déjà libérée
+  }
+}
+
+export function isLiveBlobUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  if (!url.startsWith('blob:')) return true;
+  return activeSessionBlobUrls.has(url);
+}
+
 export interface VideoMeta {
   provider: string;
   hostname: string;
@@ -59,23 +142,10 @@ export function parseExternalVideoUrl(raw: string): VideoMeta | null {
 
   const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
   let provider = 'Lien vidéo';
-  let youtubeId: string | null = null;
+  const youtubeId = extractYouTubeId(raw);
 
-  if (host === 'youtube.com' || host === 'm.youtube.com') {
+  if (youtubeId) {
     provider = 'YouTube';
-    const v = parsed.searchParams.get('v');
-    if (v && /^[a-zA-Z0-9_-]{6,15}$/.test(v)) {
-      youtubeId = v;
-    } else {
-      const match = parsed.pathname.match(/\/(shorts|embed)\/([a-zA-Z0-9_-]{6,15})/);
-      if (match) youtubeId = match[2];
-    }
-  } else if (host === 'youtu.be') {
-    provider = 'YouTube';
-    const id = parsed.pathname.slice(1).split('/')[0];
-    if (id && /^[a-zA-Z0-9_-]{6,15}$/.test(id)) {
-      youtubeId = id;
-    }
   } else if (host.includes('vimeo.com')) {
     provider = 'Vimeo';
   } else if (host.includes('dailymotion.com') || host === 'dai.ly') {

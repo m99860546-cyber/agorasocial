@@ -1,17 +1,36 @@
-import React, { useRef, useState } from 'react';
-import { Film, FileText, ImagePlus, PlaySquare, Trash2, Video } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Film,
+  FileText,
+  ImagePlus,
+  Link2,
+  PlaySquare,
+  Trash2,
+  Video,
+} from 'lucide-react';
 import {
   LongVideo,
   POST_CATEGORIES,
   PostCategory,
   PublishFormat,
-  SAMPLE_VIDEO_OPTIONS,
+  SAMPLE_YOUTUBE_OPTIONS,
   VIDEO_CATEGORIES,
   VideoCategory,
 } from '../types/social';
-import { compressImageFile, formatKb } from '../lib/media';
+import {
+  compressImageFile,
+  extractYouTubeId,
+  formatKb,
+  getYouTubeThumbnailUrl,
+  registerSessionBlobUrl,
+  revokeSessionBlobUrl,
+} from '../lib/media';
 
 interface PublishViewProps {
+  initialFormat?: PublishFormat;
+  focusYoutube?: boolean;
   onPublishPost: (payload: {
     content: string;
     category: PostCategory;
@@ -21,13 +40,17 @@ interface PublishViewProps {
     caption: string;
     category: PostCategory;
     videoUrl: string;
+    youtubeId: string | null;
     posterUrl: string;
+    isLocalVideo: boolean;
   }) => void;
   onPublishVideo: (payload: {
     title: string;
     description: string;
     category: Exclude<VideoCategory, 'Tout'>;
     videoUrl: string;
+    youtubeId: string | null;
+    isLocalVideo: boolean;
     thumbnailUrl: string;
     duration: string;
   }) => void;
@@ -41,25 +64,60 @@ const LONG_VIDEO_CATS = VIDEO_CATEGORIES.filter(
 );
 
 export const PublishView: React.FC<PublishViewProps> = ({
+  initialFormat = 'post',
+  focusYoutube = false,
   onPublishPost,
   onPublishShort,
   onPublishVideo,
 }) => {
-  const [format, setFormat] = useState<PublishFormat>('post');
+  const [format, setFormat] = useState<PublishFormat>(initialFormat);
   const [postCategory, setPostCategory] = useState<PostCategory>('Lifestyle');
   const [videoCategory, setVideoCategory] = useState<LongVideo['category']>('Lifestyle');
   const [title, setTitle] = useState('');
   const [text, setText] = useState('');
   const [imagePreview, setImagePreview] = useState<string | null>(null);
   const [imageInfo, setImageInfo] = useState<string | null>(null);
-  const [videoUrl, setVideoUrl] = useState<string>(SAMPLE_VIDEO_OPTIONS[0].url);
+  const [youtubeInput, setYoutubeInput] = useState('');
   const [localVideoName, setLocalVideoName] = useState<string | null>(null);
+  const [localBlobUrl, setLocalBlobUrl] = useState<string | null>(null);
   const [duration, setDuration] = useState('04:30');
   const [error, setError] = useState<string | null>(null);
   const [processing, setProcessing] = useState(false);
 
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
+  const youtubeInputRef = useRef<HTMLInputElement | null>(null);
+  const publishedBlobRef = useRef(false);
+  const currentBlobRef = useRef<string | null>(null);
+
+  currentBlobRef.current = localBlobUrl;
+
+  useEffect(() => {
+    setFormat(initialFormat);
+  }, [initialFormat]);
+
+  useEffect(() => {
+    if (focusYoutube && (format === 'video' || format === 'short')) {
+      const timer = window.setTimeout(() => youtubeInputRef.current?.focus(), 80);
+      return () => window.clearTimeout(timer);
+    }
+  }, [focusYoutube, format]);
+
+  // Libère proprement les URL temporaires si l'utilisateur quitte sans publier
+  useEffect(() => {
+    return () => {
+      if (!publishedBlobRef.current && currentBlobRef.current) {
+        revokeSessionBlobUrl(currentBlobRef.current);
+      }
+    };
+  }, []);
+
+  const trimmedYoutube = youtubeInput.trim();
+  const parsedYoutubeId = trimmedYoutube ? extractYouTubeId(trimmedYoutube) : null;
+  const youtubeError =
+    trimmedYoutube.length > 0 && !parsedYoutubeId
+      ? 'Lien YouTube invalide. Utilisez un lien youtube.com/watch?v=..., youtu.be/... ou youtube.com/shorts/...'
+      : null;
 
   const handleImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -78,7 +136,16 @@ export const PublishView: React.FC<PublishViewProps> = ({
       );
     } finally {
       setProcessing(false);
+      e.target.value = '';
     }
+  };
+
+  const clearLocalVideo = () => {
+    if (localBlobUrl) {
+      revokeSessionBlobUrl(localBlobUrl);
+    }
+    setLocalBlobUrl(null);
+    setLocalVideoName(null);
   };
 
   const handleVideoFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -86,12 +153,19 @@ export const PublishView: React.FC<PublishViewProps> = ({
     if (!file) return;
     if (!file.type.startsWith('video/')) {
       setError('Veuillez choisir un fichier vidéo valide (MP4, WebM, MOV).');
+      e.target.value = '';
       return;
     }
     setError(null);
+    if (localBlobUrl) {
+      revokeSessionBlobUrl(localBlobUrl);
+    }
     const blobUrl = URL.createObjectURL(file);
-    setVideoUrl(blobUrl);
+    registerSessionBlobUrl(blobUrl);
+    setLocalBlobUrl(blobUrl);
     setLocalVideoName(file.name);
+    setYoutubeInput('');
+    e.target.value = '';
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -113,27 +187,55 @@ export const PublishView: React.FC<PublishViewProps> = ({
         setError('Ajoutez une courte légende pour votre Short.');
         return;
       }
+      if (trimmedYoutube && !parsedYoutubeId) {
+        setError('Corrigez ou videz le lien YouTube avant de publier ce Short.');
+        return;
+      }
+      const isLocal = !parsedYoutubeId && Boolean(localBlobUrl);
+      if (isLocal) publishedBlobRef.current = true;
+      const autoYtThumb = parsedYoutubeId
+        ? getYouTubeThumbnailUrl(parsedYoutubeId)
+        : null;
+
       onPublishShort({
         caption: text.trim(),
         category: postCategory,
-        videoUrl,
-        posterUrl: imagePreview || DEFAULT_SHORT_POSTER,
+        videoUrl: isLocal && localBlobUrl ? localBlobUrl : '',
+        youtubeId: parsedYoutubeId,
+        posterUrl: imagePreview || autoYtThumb || DEFAULT_SHORT_POSTER,
+        isLocalVideo: isLocal,
       });
     } else {
       if (!title.trim()) {
         setError('Indiquez un titre pour votre vidéo.');
         return;
       }
+      if (trimmedYoutube && !parsedYoutubeId) {
+        setError('Corrigez ou videz le lien YouTube avant de publier cette vidéo.');
+        return;
+      }
+      const isLocal = !parsedYoutubeId && Boolean(localBlobUrl);
+      if (isLocal) publishedBlobRef.current = true;
+      const autoYtThumb = parsedYoutubeId
+        ? getYouTubeThumbnailUrl(parsedYoutubeId)
+        : null;
+
       onPublishVideo({
         title: title.trim(),
         description: text.trim() || title.trim(),
         category: videoCategory,
-        videoUrl,
-        thumbnailUrl: imagePreview || DEFAULT_VIDEO_THUMB,
-        duration: duration.trim() || '04:30',
+        videoUrl: isLocal && localBlobUrl ? localBlobUrl : '',
+        youtubeId: parsedYoutubeId,
+        isLocalVideo: isLocal,
+        thumbnailUrl: imagePreview || autoYtThumb || DEFAULT_VIDEO_THUMB,
+        duration: parsedYoutubeId ? 'YouTube' : duration.trim() || '04:30',
       });
     }
   };
+
+  const ytPreviewThumb = parsedYoutubeId
+    ? getYouTubeThumbnailUrl(parsedYoutubeId)
+    : null;
 
   return (
     <div className="bg-white px-4 py-5 sm:px-5">
@@ -173,7 +275,7 @@ export const PublishView: React.FC<PublishViewProps> = ({
         })}
       </div>
 
-      <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+      <form onSubmit={handleSubmit} className="mt-5 space-y-4 pb-24">
         {format === 'video' && (
           <div>
             <label
@@ -191,6 +293,164 @@ export const PublishView: React.FC<PublishViewProps> = ({
               maxLength={120}
               className="mt-1.5 min-h-[46px] w-full rounded-xl border border-slate-200 bg-white px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
             />
+          </div>
+        )}
+
+        {/* Lien YouTube optionnel pour Shorts et Vidéos */}
+        {(format === 'video' || format === 'short') && (
+          <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+            <label
+              htmlFor="youtube-url"
+              className="flex items-center gap-1.5 text-xs font-semibold text-slate-800"
+            >
+              <Link2 className="h-4 w-4 text-blue-700" />
+              <span>Lien YouTube (optionnel)</span>
+            </label>
+            <input
+              ref={youtubeInputRef}
+              id="youtube-url"
+              type="url"
+              value={youtubeInput}
+              onChange={(e) => {
+                setYoutubeInput(e.target.value);
+                if (e.target.value.trim() && localBlobUrl) {
+                  clearLocalVideo();
+                }
+              }}
+              placeholder="https://www.youtube.com/watch?v=... ou https://youtu.be/..."
+              className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+            />
+
+            {/* Choix rapide d'exemples YouTube vérifiés */}
+            <div className="no-scrollbar flex gap-1.5 overflow-x-auto pb-0.5">
+              {SAMPLE_YOUTUBE_OPTIONS.slice(0, 3).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    clearLocalVideo();
+                    setYoutubeInput(opt.url);
+                  }}
+                  className="min-h-[32px] shrink-0 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 hover:border-blue-300 hover:text-blue-700"
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {youtubeError && (
+              <p className="text-xs font-medium text-rose-600" role="alert">
+                {youtubeError}
+              </p>
+            )}
+            {parsedYoutubeId && (
+              <div className="flex items-center gap-3 rounded-xl bg-white p-2.5">
+                {ytPreviewThumb && (
+                  <img
+                    src={ytPreviewThumb}
+                    alt="Aperçu miniature YouTube"
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                    }}
+                    className="h-14 w-24 shrink-0 rounded-lg bg-slate-200 object-cover"
+                  />
+                )}
+                <div className="min-w-0 flex-1 text-xs">
+                  <p className="flex items-center gap-1 font-semibold text-emerald-700">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>Vidéo YouTube détectée</span>
+                  </p>
+                  <p className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
+                    ID : {parsedYoutubeId}
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Import fichier vidéo local */}
+        {(format === 'short' || format === 'video') && !parsedYoutubeId && (
+          <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-800">
+                Ou importer un fichier vidéo local
+              </span>
+              <input
+                ref={videoInputRef}
+                type="file"
+                accept="video/*"
+                onChange={handleVideoFile}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => videoInputRef.current?.click()}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-blue-700 bg-white px-3 text-xs font-semibold text-blue-700 hover:bg-blue-50"
+              >
+                <Video className="h-4 w-4" />
+                <span>Choisir une vidéo</span>
+              </button>
+            </div>
+
+            {localVideoName && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 rounded-xl bg-white px-3 py-2 text-xs text-slate-700">
+                  <span className="truncate font-medium">{localVideoName}</span>
+                  <button
+                    type="button"
+                    onClick={clearLocalVideo}
+                    className="shrink-0 font-semibold text-rose-600 hover:underline"
+                  >
+                    Retirer
+                  </button>
+                </div>
+                {localBlobUrl && (
+                  <div
+                    className={`overflow-hidden rounded-xl bg-slate-950 ${
+                      format === 'short'
+                        ? 'mx-auto aspect-[9/16] max-w-[200px]'
+                        : 'aspect-video w-full'
+                    }`}
+                  >
+                    <video
+                      key={localBlobUrl}
+                      src={localBlobUrl}
+                      muted
+                      playsInline
+                      controls
+                      preload="metadata"
+                      className="h-full w-full object-cover"
+                    />
+                  </div>
+                )}
+                <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-relaxed text-amber-900">
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                  <span>
+                    Un fichier vidéo local reste visible uniquement sur cet appareil pendant la session. Pour que votre vidéo soit visible par les autres téléphones, collez un lien YouTube ou un lien vidéo public.
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {format === 'video' && (
+              <div>
+                <label
+                  htmlFor="video-duration"
+                  className="block text-[11px] font-medium text-slate-600"
+                >
+                  Durée affichée (ex. 06:45)
+                </label>
+                <input
+                  id="video-duration"
+                  type="text"
+                  value={duration}
+                  onChange={(e) => setDuration(e.target.value)}
+                  maxLength={8}
+                  className="mt-1 min-h-[40px] w-28 rounded-xl border border-slate-200 bg-white px-3 text-xs tabular-nums text-slate-900"
+                />
+              </div>
+            )}
           </div>
         )}
 
@@ -261,88 +521,6 @@ export const PublishView: React.FC<PublishViewProps> = ({
           />
         </div>
 
-        {/* Import média vidéo pour Short ou Vidéo longue */}
-        {(format === 'short' || format === 'video') && (
-          <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-slate-800">
-                Source vidéo
-              </span>
-              <input
-                ref={videoInputRef}
-                type="file"
-                accept="video/*"
-                onChange={handleVideoFile}
-                className="hidden"
-              />
-              <button
-                type="button"
-                onClick={() => videoInputRef.current?.click()}
-                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-blue-700 bg-white px-3 text-xs font-semibold text-blue-700 hover:bg-blue-50"
-              >
-                <Video className="h-4 w-4" />
-                <span>Choisir un fichier vidéo</span>
-              </button>
-            </div>
-
-            {localVideoName ? (
-              <div className="flex items-center justify-between gap-2 rounded-xl bg-white px-3 py-2 text-xs text-slate-700">
-                <span className="truncate font-medium">{localVideoName}</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLocalVideoName(null);
-                    setVideoUrl(SAMPLE_VIDEO_OPTIONS[0].url);
-                  }}
-                  className="text-rose-600 hover:underline shrink-0"
-                >
-                  Retirer
-                </button>
-              </div>
-            ) : (
-              <div>
-                <label
-                  htmlFor="sample-video"
-                  className="block text-[11px] font-medium text-slate-600"
-                >
-                  Ou utiliser une vidéo d&apos;exemple libre de droits
-                </label>
-                <select
-                  id="sample-video"
-                  value={videoUrl}
-                  onChange={(e) => setVideoUrl(e.target.value)}
-                  className="mt-1 min-h-[42px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs text-slate-800 focus:border-blue-600 focus:outline-none"
-                >
-                  {SAMPLE_VIDEO_OPTIONS.map((opt) => (
-                    <option key={opt.url} value={opt.url}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-
-            {format === 'video' && (
-              <div>
-                <label
-                  htmlFor="video-duration"
-                  className="block text-[11px] font-medium text-slate-600"
-                >
-                  Durée affichée (ex. 06:45)
-                </label>
-                <input
-                  id="video-duration"
-                  type="text"
-                  value={duration}
-                  onChange={(e) => setDuration(e.target.value)}
-                  maxLength={8}
-                  className="mt-1 min-h-[40px] w-28 rounded-xl border border-slate-200 bg-white px-3 text-xs tabular-nums text-slate-900"
-                />
-              </div>
-            )}
-          </div>
-        )}
-
         {/* Image / Miniature */}
         <div>
           <input
@@ -373,6 +551,10 @@ export const PublishView: React.FC<PublishViewProps> = ({
               <img
                 src={imagePreview}
                 alt="Aperçu avant publication"
+                onError={() => {
+                  setImagePreview(null);
+                  setImageInfo(null);
+                }}
                 className="max-h-64 w-full object-cover"
               />
               <button
