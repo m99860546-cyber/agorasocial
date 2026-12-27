@@ -575,7 +575,7 @@ const FR: TranslationDict = {
     payNabooLoadingBtn: 'Préparation du paiement…',
     nabooNotConfiguredNotice:
       'Relais serveur NabooPay non configuré — utilisez votre clé API Gemini BYOK gratuitement en attendant',
-    nabooTimeoutError: "Le relais NabooPay n'a pas répondu à temps (15 s). Veuillez réessayer.",
+    nabooTimeoutError: "Le relais NabooPay n'a pas répondu à temps (60 s). Veuillez réessayer.",
     nabooNetworkError: 'Impossible de lancer le paiement NabooPay pour le moment.',
     nabooInvalidEndpoint: "L'URL du relais NabooPay doit être une adresse HTTPS valide.",
     nabooInvalidCheckoutUrl: 'Le lien de paiement renvoyé par le serveur est invalide.',
@@ -863,7 +863,7 @@ const EN: TranslationDict = {
     payNabooLoadingBtn: 'Preparing checkout…',
     nabooNotConfiguredNotice:
       'NabooPay server relay not configured — use your Gemini BYOK API key for free in the meantime',
-    nabooTimeoutError: 'NabooPay relay timed out after 15s. Please try again.',
+    nabooTimeoutError: 'NabooPay relay timed out after 60s. Please try again.',
     nabooNetworkError: 'Unable to start NabooPay checkout right now.',
     nabooInvalidEndpoint: 'The NabooPay relay URL must be a valid HTTPS address.',
     nabooInvalidCheckoutUrl: 'The checkout link returned by the server is invalid.',
@@ -1117,7 +1117,7 @@ const ES: TranslationDict = {
     payNabooLoadingBtn: 'Preparando el pago…',
     nabooNotConfiguredNotice:
       'Servidor relais NabooPay no configurado — mientras tanto usa tu clave API Gemini BYOK gratis',
-    nabooTimeoutError: 'El servidor NabooPay no respondió a tiempo (15 s). Inténtalo de nuevo.',
+    nabooTimeoutError: 'El servidor NabooPay no respondió a tiempo (60 s). Inténtalo de nuevo.',
     nabooNetworkError: 'No se pudo iniciar el pago con NabooPay en este momento.',
     nabooInvalidEndpoint: 'La URL del servidor NabooPay debe ser una dirección HTTPS válida.',
     nabooInvalidCheckoutUrl: 'El enlace de pago devuelto por el servidor no es válido.',
@@ -1371,7 +1371,7 @@ const PT: TranslationDict = {
     payNabooLoadingBtn: 'Preparando pagamento…',
     nabooNotConfiguredNotice:
       'Servidor relais NabooPay não configurado — enquanto isso use sua chave API Gemini BYOK grátis',
-    nabooTimeoutError: 'O servidor NabooPay não respondeu a tempo (15 s). Tente novamente.',
+    nabooTimeoutError: 'O servidor NabooPay não respondeu a tempo (60 s). Tente novamente.',
     nabooNetworkError: 'Não foi possível iniciar o pagamento com NabooPay agora.',
     nabooInvalidEndpoint: 'A URL do servidor NabooPay deve ser um endereço HTTPS válido.',
     nabooInvalidCheckoutUrl: 'O link de pagamento retornado pelo servidor é inválido.',
@@ -1627,7 +1627,7 @@ const AR: TranslationDict = {
     payNabooLoadingBtn: 'جارٍ تجهيز الدفع…',
     nabooNotConfiguredNotice:
       'وسيط خادم NabooPay غير مهيأ — استخدم مفتاح Gemini BYOK مجاناً في الوقت الحالي',
-    nabooTimeoutError: 'انتهت مهلة خادم NabooPay (15 ثانية). يرجى المحاولة مجدداً.',
+    nabooTimeoutError: 'انتهت مهلة خادم NabooPay (60 ثانية). يرجى المحاولة مجدداً.',
     nabooNetworkError: 'تعذر بدء الدفع عبر NabooPay حالياً.',
     nabooInvalidEndpoint: 'يجب أن يكون رابط وسيط NabooPay بصيغة HTTPS صالحة.',
     nabooInvalidCheckoutUrl: 'رابط الدفع الذي أعاده الخادم غير صالح.',

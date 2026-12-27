@@ -12,16 +12,16 @@ export type LicensePlanName = CheckoutPlanKey | 'pro';
  * côté serveur uniquement, recalcule le montant selon planId/currency et renvoie { checkoutUrl }.
  * Ne stockez et n'exposez JAMAIS votre clé API NabooPay côté navigateur.
  */
-export const NABOOPAY_CHECKOUT_ENDPOINT = '';
+export const NABOOPAY_CHECKOUT_ENDPOINT = 'https://studio-video-backend.onrender.com/api/naboopay/checkout';
 
-export const PAYMENT_TIMEOUT_MS = 15_000;
+export const PAYMENT_TIMEOUT_MS = 60_000;
 
 /**
  * URL HTTPS optionnelle du backend qui vérifie une clé de licence SV10-...
  * Reçoit POST { key: string } et renvoie { active: boolean, plan?: string, expiresAt?: string | null }.
  * Si vide (''), la validation locale de démonstration est conservée.
  */
-export const LICENSE_VERIFY_ENDPOINT = '';
+export const LICENSE_VERIFY_ENDPOINT = 'https://studio-video-backend.onrender.com/api/license/verify';
 
 export const LICENSE_VERIFY_TIMEOUT_MS = 15_000;
 
@@ -124,12 +124,12 @@ export interface NabooPayCheckoutResult {
 }
 
 /**
- * Demande une session de paiement NabooPay (Wave, Orange Money, Visa, Mastercard) au relais serveur.
- * Envoie { planId, currency, amount } en POST avec un délai max de 15 s.
- * Remarque sécurité : le serveur doit toujours recalculer le montant officiel depuis planId/currency.
+ * Demande une session de paiement NabooPay (Wave, Orange Money) au relais serveur.
+ * Envoie uniquement { planId } en POST avec un délai max de 60 s (réveil Render).
+ * Le serveur applique les montants officiels et appelle NabooPay avec sa clé privée.
  */
 export async function createNabooPayCheckout(
-  params: { planId: CheckoutPlanKey; currency: CheckoutCurrency; amount: number },
+  params: { planId: CheckoutPlanKey },
   endpointOverride?: string
 ): Promise<NabooPayCheckoutResult> {
   const rawEndpoint = (endpointOverride ?? NABOOPAY_CHECKOUT_ENDPOINT).trim();
@@ -146,7 +146,6 @@ export async function createNabooPayCheckout(
   if (!tier) {
     return { ok: false, errorCode: 'invalid_response' };
   }
-  const canonicalAmount = tier.prices[params.currency];
 
   const controller = new AbortController();
   const timeoutId = globalThis.setTimeout(() => controller.abort(), PAYMENT_TIMEOUT_MS);
@@ -158,11 +157,7 @@ export async function createNabooPayCheckout(
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify({
-        planId: params.planId,
-        currency: params.currency,
-        amount: canonicalAmount,
-      }),
+      body: JSON.stringify({ planId: params.planId }),
       signal: controller.signal,
     });
 

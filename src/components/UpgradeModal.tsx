@@ -143,11 +143,8 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
     setCheckoutBanner(null);
     setLoadingTierId(tier.id);
     try {
-      const amount = tier.prices[currency];
       const res = await createNabooPayCheckout({
         planId: tier.checkoutKey,
-        currency,
-        amount,
       });
 
       if (res.ok && res.checkoutUrl) {
