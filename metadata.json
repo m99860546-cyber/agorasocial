@@ -1,6 +1,6 @@
 {
-  "name": "Trame",
-  "description": "Réseau social ouvert à tous, pensé pour mobile : découvrez, publiez, aimez, commentez et échangez librement entre membres et créateurs.",
+  "name": "Studio Vidéo 10+",
+  "description": "Studio de préparation de vidéos narrées de 1 à 120 minutes : fiches personnages cohérentes, script voix off par chapitres, découpage scène par scène, montage navigateur et prompts prêts pour CapCut.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

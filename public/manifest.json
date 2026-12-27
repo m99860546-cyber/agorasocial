@@ -1,17 +1,22 @@
 {
   "id": "/",
-  "name": "AgoraSocial — Réseau social ouvert",
-  "short_name": "AgoraSocial",
-  "description": "Réseau social ouvert à tous pour publier, découvrir, aimer, commenter et partager vos idées, photos et discussions du quotidien.",
-  "lang": "fr",
+  "name": "Studio Vidéo 10+",
+  "short_name": "Studio 10+",
+  "description": "Studio de préparation de vidéos narrées de 1 à 120 minutes : scripts par chapitres, fiches personnages, découpage scène par scène et montage navigateur prêt pour CapCut.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "orientation": "portrait-primary",
-  "theme_color": "#1D4ED8",
-  "background_color": "#F7F8FA",
-  "categories": ["social", "lifestyle", "entertainment"],
+  "orientation": "any",
+  "background_color": "#0A0A0C",
+  "theme_color": "#0A0A0C",
+  "lang": "fr",
   "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
     {
       "src": "/pwa-192x192.png",
       "sizes": "192x192",

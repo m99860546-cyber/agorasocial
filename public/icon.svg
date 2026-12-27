@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
-  <rect width="512" height="512" rx="112" fill="#1D4ED8"/>
-  <path d="M256 120L132 392H196L222 330H290L316 392H380L256 120ZM242 278L256 240L270 278H242Z" fill="#FFFFFF"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Studio Vidéo 10+">
+  <rect width="64" height="64" rx="14" fill="#0A0A0C"/>
+  <rect x="6" y="6" width="52" height="52" rx="10" fill="none" stroke="#C9A24B" stroke-opacity="0.45" stroke-width="1.5"/>
+  <polygon points="24,18 46,32 24,46" fill="#B91C1C"/>
+  <rect x="16" y="18" width="4" height="28" rx="1.5" fill="#C9A24B"/>
 </svg>
