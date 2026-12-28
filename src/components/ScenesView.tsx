@@ -14,11 +14,13 @@ import {
   Video,
   Volume2,
   VolumeX,
+  Zap,
 } from 'lucide-react';
 import type { SceneCard, StudioProject, ThumbnailConcept } from '../types/studio';
 import { ThumbnailStudio } from './ThumbnailStudio';
 import { copyTextToClipboard, downloadDataUrl, slugifyFilename } from '../lib/studioExport';
-import { generateSceneImage } from '../lib/studioApi';
+import { boostScene, generateSceneImage } from '../lib/studioApi';
+import { computeRetentionReport } from '../lib/retentionScore';
 import {
   DEFAULT_VIDEO_ENGINE_ID,
   VIDEO_ENGINES,
@@ -49,6 +51,7 @@ interface ScenesViewProps {
       >
     >
   ) => void;
+  onUpdateScene?: (sceneNumber: number, patch: Partial<SceneCard>) => void;
   onSaveThumbnailConcepts: (concepts: ThumbnailConcept[]) => void;
   onNotify: (message: string, tone?: 'ok' | 'err') => void;
 }
@@ -127,12 +130,31 @@ function getEffectiveBudgetMode(
   return 'image';
 }
 
+function parseTimecodeSec(tc: string): number {
+  const parts = tc.trim().split(':').map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+function estimateSceneDurationSec(scene: SceneCard): number {
+  if (scene.clipDurationSec && scene.clipDurationSec >= 1) {
+    return Math.round(scene.clipDurationSec);
+  }
+  const diff = Math.round(parseTimecodeSec(scene.timecodeEnd) - parseTimecodeSec(scene.timecodeStart));
+  if (diff >= 1) return Math.min(25, Math.max(8, diff));
+  const words = scene.scriptExcerpt.trim().split(/\s+/).filter(Boolean).length;
+  return Math.min(25, Math.max(8, Math.round((words / 150) * 60)));
+}
+
 export const ScenesView: React.FC<ScenesViewProps> = ({
   project,
   apiKeys,
   onSaveSceneImage,
   onUpdateProjectVideoSettings,
   onUpdateSceneVideoSettings,
+  onUpdateScene,
   onSaveThumbnailConcepts,
   onNotify,
 }) => {
@@ -140,15 +162,21 @@ export const ScenesView: React.FC<ScenesViewProps> = ({
   const [selectedLocation, setSelectedLocation] = useState<string>('ALL');
   const [budgetFilter, setBudgetFilter] = useState<'ALL' | 'video' | 'image'>('ALL');
   const [copiedSceneNum, setCopiedSceneNum] = useState<number | null>(null);
+  const [copiedAll, setCopiedAll] = useState(false);
   const [generatingSceneNum, setGeneratingSceneNum] = useState<number | null>(null);
+  const [boostingSceneNum, setBoostingSceneNum] = useState<number | null>(null);
   const [sceneErrors, setSceneErrors] = useState<Record<number, string>>({});
 
   const defaultEngineId = project.videoEngineId ?? DEFAULT_VIDEO_ENGINE_ID;
   const defaultEngine = getVideoEngine(defaultEngineId);
   const defaultNativeAudio = Boolean(project.nativeAudioEnabled);
-  const isRtl = Boolean(
-    project.isRtl ?? resolveLanguage(project.language, project.customLanguageName).rtl
+  const resolvedLang = useMemo(
+    () => resolveLanguage(project.language, project.customLanguageName),
+    [project.language, project.customLanguageName]
   );
+  const isRtl = Boolean(project.isRtl ?? resolvedLang.rtl);
+
+  const retentionReport = useMemo(() => computeRetentionReport(project), [project]);
 
   const revealSceneNum = useMemo(
     () => detectRevealSceneNumber(project.scenes),
@@ -200,6 +228,56 @@ export const ScenesView: React.FC<ScenesViewProps> = ({
     }
   };
 
+  const handleCopyAllScenes = async () => {
+    if (project.scenes.length === 0) {
+      onNotify('Aucune scène à copier.', 'err');
+      return;
+    }
+    const blocks = project.scenes.map((scene) => {
+      const numLabel = String(scene.number).padStart(2, '0');
+      const dur = estimateSceneDurationSec(scene);
+      const sceneEngineId = scene.videoEngineOverride ?? defaultEngineId;
+      const sceneEngine = getVideoEngine(sceneEngineId);
+      const sceneDurationSec = sceneEngine.durationChoices.includes(
+        scene.clipDurationSec ?? -1
+      )
+        ? (scene.clipDurationSec as number)
+        : sceneEngine.defaultDurationSec;
+      const sceneNativeAudio = sceneEngine.supportsNativeAudio
+        ? (scene.nativeAudioOverride ?? defaultNativeAudio)
+        : false;
+      const prompt = buildOptimizedVideoPrompt({
+        scene,
+        aspectRatio: project.aspectRatio,
+        engineId: sceneEngine.id,
+        clipDurationSec: sceneDurationSec,
+        nativeAudioEnabled: sceneNativeAudio,
+      });
+
+      const lines = [
+        `=== SCÈNE ${numLabel} (${scene.timecodeStart} - ${scene.timecodeEnd} · ~${dur}s) ===`,
+        `Personnages / Lieu : ${scene.charactersPresent.length > 0 ? scene.charactersPresent.join(', ') : 'Ambiance'}${scene.locationName ? ` · ${scene.locationName}` : ''}`,
+        `Cadrage : ${scene.framing} | Mouvement caméra : ${scene.cameraMotion}`,
+        `Émotion : ${scene.emotion} | Éclairage : ${scene.lighting}`,
+      ];
+      if (scene.action) lines.push(`Action : ${scene.action}`);
+      if (scene.musicMood) lines.push(`Musique conseillée : ${scene.musicMood}`);
+      if (scene.soundEffects) lines.push(`Bruitages : ${scene.soundEffects}`);
+      lines.push(`Voix off : ${scene.scriptExcerpt}`);
+      lines.push(`Prompt (${sceneEngine.name}) :\n${prompt}`);
+      return lines.join('\n');
+    });
+
+    const ok = await copyTextToClipboard(blocks.join('\n\n'));
+    if (ok) {
+      setCopiedAll(true);
+      onNotify(`${project.scenes.length} scènes copiées (Scène 01 à ${String(project.scenes.length).padStart(2, '0')}).`);
+      window.setTimeout(() => setCopiedAll(false), 2200);
+    } else {
+      onNotify('Impossible de copier automatiquement.', 'err');
+    }
+  };
+
   const handleGenerateImage = async (sceneNum: number, prompt: string) => {
     setGeneratingSceneNum(sceneNum);
     setSceneErrors((prev) => {
@@ -227,6 +305,51 @@ export const ScenesView: React.FC<ScenesViewProps> = ({
     }
   };
 
+  const handleBoostScene = async (scene: SceneCard) => {
+    setBoostingSceneNum(scene.number);
+    setSceneErrors((prev) => {
+      const next = { ...prev };
+      delete next[scene.number];
+      return next;
+    });
+    try {
+      const res = await boostScene({
+        scene: {
+          number: scene.number,
+          scriptExcerpt: scene.scriptExcerpt,
+          emotion: scene.emotion,
+          framing: scene.framing,
+          cameraMotion: scene.cameraMotion,
+          action: scene.action,
+          musicMood: scene.musicMood,
+          soundEffects: scene.soundEffects,
+        },
+        languageName: resolvedLang.geminiName,
+        goal: 'both',
+      });
+      const patch: Partial<SceneCard> = {
+        scriptExcerpt: res.scriptExcerpt || scene.scriptExcerpt,
+        ...(res.action ? { action: res.action } : {}),
+        ...(res.emotion ? { emotion: res.emotion } : {}),
+        ...(res.framing ? { framing: res.framing } : {}),
+        ...(res.cameraMotion ? { cameraMotion: res.cameraMotion } : {}),
+        ...(res.musicMood ? { musicMood: res.musicMood } : {}),
+        ...(res.soundEffects ? { soundEffects: res.soundEffects } : {}),
+      };
+      onUpdateScene?.(scene.number, patch);
+      onNotify(
+        `Scène ${String(scene.number).padStart(2, '0')} dynamisée — ${res.note || 'rythme et tension renforcés.'}`
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Impossible de dynamiser cette scène.';
+      setSceneErrors((prev) => ({ ...prev, [scene.number]: msg }));
+      onNotify(msg, 'err');
+    } finally {
+      setBoostingSceneNum(null);
+    }
+  };
+
   const isVertical = project.aspectRatio === '9:16';
 
   return (
@@ -246,20 +369,110 @@ export const ScenesView: React.FC<ScenesViewProps> = ({
           </p>
         </div>
 
-        {(selectedCharacter !== 'ALL' || selectedLocation !== 'ALL' || budgetFilter !== 'ALL') && (
+        <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
           <button
             type="button"
-            onClick={() => {
-              setSelectedCharacter('ALL');
-              setSelectedLocation('ALL');
-              setBudgetFilter('ALL');
-            }}
-            className="self-start md:self-auto text-xs text-gold hover:text-gold-soft underline underline-offset-4 cursor-pointer"
+            onClick={() => void handleCopyAllScenes()}
+            className="min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl border border-gold/55 bg-gold/10 hover:bg-gold/15 text-xs sm:text-sm font-semibold text-ivory transition-colors cursor-pointer"
           >
-            Réinitialiser les filtres ({filteredScenes.length}/{project.scenes.length})
+            {copiedAll ? (
+              <>
+                <Check className="w-4 h-4 text-gold" />
+                Tout copié !
+              </>
+            ) : (
+              <>
+                <Copy className="w-4 h-4 text-gold" />
+                Tout copier (Scène 01 à {String(project.scenes.length).padStart(2, '0')})
+              </>
+            )}
           </button>
-        )}
+
+          {(selectedCharacter !== 'ALL' || selectedLocation !== 'ALL' || budgetFilter !== 'ALL') && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedCharacter('ALL');
+                setSelectedLocation('ALL');
+                setBudgetFilter('ALL');
+              }}
+              className="text-xs text-gold hover:text-gold-soft underline underline-offset-4 cursor-pointer"
+            >
+              Réinitialiser les filtres ({filteredScenes.length}/{project.scenes.length})
+            </button>
+          )}
+        </div>
       </div>
+
+      {/* Contrôle qualité & Score de rétention / 100 */}
+      <section className="rounded-2xl border border-border-strong bg-surface p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <p className="inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-[0.18em] text-gold">
+              <Zap className="w-3.5 h-3.5 shrink-0" />
+              Contrôle qualité &amp; rétention
+            </p>
+            <h3 className="font-display text-xl font-semibold text-ivory">
+              Score de rétention :{' '}
+              <span
+                className={`font-mono tabular-nums ${
+                  retentionReport.score >= 75
+                    ? 'text-gold'
+                    : retentionReport.score >= 55
+                      ? 'text-ivory'
+                      : 'text-crimson-soft'
+                }`}
+              >
+                {retentionReport.score} / 100
+              </span>
+              <span className="ms-2 text-xs font-sans font-normal text-stone">
+                · {retentionReport.gradeLabel}
+              </span>
+            </h3>
+          </div>
+
+          <div className="w-full sm:w-44 h-2.5 rounded-full bg-surface-elevated overflow-hidden shrink-0">
+            <div
+              className="h-full bg-gradient-to-r from-crimson via-crimson-soft to-gold transition-all duration-300"
+              style={{ width: `${Math.max(4, Math.min(100, retentionReport.score))}%` }}
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {retentionReport.breakdown.map((item) => (
+            <div
+              key={item.id}
+              className={`rounded-xl border p-3 space-y-1 ${
+                item.status === 'good'
+                  ? 'border-gold/35 bg-gold/5'
+                  : item.status === 'warn'
+                    ? 'border-border-strong bg-obsidian/70'
+                    : 'border-crimson/45 bg-crimson/10'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-ivory">{item.label}</span>
+                <span className="font-mono font-semibold text-gold tabular-nums">
+                  {item.score}/{item.maxScore}
+                </span>
+              </div>
+              <p className="text-[11px] text-stone leading-snug">{item.detail}</p>
+            </div>
+          ))}
+        </div>
+
+        {retentionReport.suggestions.length > 0 && (
+          <div className="text-xs text-stone space-y-1 pt-1 border-t border-border-subtle">
+            {retentionReport.suggestions.map((tip, idx) => (
+              <p key={idx} className="leading-relaxed">
+                <span className="text-gold me-1.5">•</span>
+                {tip}
+              </p>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Compteur budget "Mode économique" */}
       <section className="rounded-2xl border border-gold/35 bg-gold/5 p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -488,7 +701,7 @@ export const ScenesView: React.FC<ScenesViewProps> = ({
                       Scène {numLabel}
                     </span>
                     <span className="font-mono text-xs text-gold tabular-nums">
-                      {scene.timecodeStart} - {scene.timecodeEnd}
+                      {scene.timecodeStart} - {scene.timecodeEnd} · ~{estimateSceneDurationSec(scene)}s
                     </span>
                   </div>
 
@@ -602,9 +815,33 @@ export const ScenesView: React.FC<ScenesViewProps> = ({
                       </p>
                     </div>
 
-                    <p className="text-[11px] text-stone">
-                      {scene.emotion} · {scene.lighting} · {scene.framing}
-                    </p>
+                    <div className="space-y-1 text-[11px] text-stone">
+                      <p>
+                        {scene.emotion} · {scene.lighting} · {scene.framing}
+                      </p>
+                      {scene.action && (
+                        <p className="text-ivory/80 leading-snug">
+                          <span className="font-mono uppercase text-[10px] text-gold me-1">Action :</span>
+                          {scene.action}
+                        </p>
+                      )}
+                      {(scene.musicMood || scene.soundEffects) && (
+                        <p className="text-stone-dim leading-snug">
+                          {scene.musicMood && (
+                            <span className="me-2">
+                              <span className="font-mono uppercase text-[10px] text-gold/80 me-1">Musique :</span>
+                              {scene.musicMood}
+                            </span>
+                          )}
+                          {scene.soundEffects && (
+                            <span>
+                              <span className="font-mono uppercase text-[10px] text-gold/80 me-1">Bruitages :</span>
+                              {scene.soundEffects}
+                            </span>
+                          )}
+                        </p>
+                      )}
+                    </div>
 
                     {/* Contrôles Moteur vidéo IA par scène */}
                     <div className="rounded-xl border border-border-subtle bg-obsidian/55 p-2.5 space-y-2">
@@ -719,6 +956,27 @@ export const ScenesView: React.FC<ScenesViewProps> = ({
                   </div>
 
                   <div className="grid grid-cols-1 gap-2 pt-1">
+                    {onUpdateScene && (
+                      <button
+                        type="button"
+                        disabled={boostingSceneNum === scene.number}
+                        onClick={() => void handleBoostScene(scene)}
+                        className="min-h-[40px] w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-crimson/55 bg-crimson/12 hover:bg-crimson/22 disabled:opacity-60 text-xs font-semibold text-ivory transition-colors cursor-pointer"
+                      >
+                        {boostingSceneNum === scene.number ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-gold shrink-0" />
+                            <span>Dynamisation…</span>
+                          </>
+                        ) : (
+                          <>
+                            <Zap className="w-3.5 h-3.5 text-gold shrink-0" />
+                            <span>Dynamiser cette scène</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() =>

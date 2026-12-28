@@ -154,7 +154,13 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
           message: t.plans.nabooRedirectFallback,
           checkoutUrl: res.checkoutUrl,
         });
-        window.location.assign(res.checkoutUrl);
+        try {
+          if (typeof window !== 'undefined' && typeof window.location?.assign === 'function') {
+            window.location.assign(res.checkoutUrl);
+          }
+        } catch {
+          // Leave the fallback link banner visible if iframe navigation is blocked
+        }
         return;
       }
 

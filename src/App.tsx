@@ -58,6 +58,7 @@ import {
 } from './types/studio';
 import {
   generateBible,
+  generateSceneImage,
   generateScenesBatch,
   generateScriptChapter,
   getErrorCode,
@@ -199,6 +200,7 @@ export function App() {
     sceneCountOverride: null,
     language: 'fr',
     customLanguageName: '',
+    tone: 'dramatique',
     visualStyle: 'realiste',
     aspectRatio: '16:9',
     videoEngineId: DEFAULT_VIDEO_ENGINE_ID,
@@ -280,7 +282,8 @@ export function App() {
   }, [notify]);
 
   const runGenerationPipeline = useCallback(
-    async (existingDraft: GenerationDraft | null) => {
+    async (existingDraft: GenerationDraft | null, options?: { autoVideo?: boolean }) => {
+      const autoVideo = Boolean(options?.autoVideo);
       const activeForm = existingDraft ? existingDraft.form : form;
       const cleanTopic = activeForm.topic.trim();
       if (cleanTopic.length < 8) {
@@ -442,7 +445,9 @@ export function App() {
           updateStep(
             'bible',
             'done',
-            `${bible.characters.length} pers. · ${bible.locations.length} lieux · ${bible.chapters.length} ch.`
+            `${bible.characters.length} pers. · ${bible.locations.length} lieux · ${bible.chapters.length} ch.${
+              bible.modelUsed ? ` (${bible.modelUsed}${bible.elapsedSeconds ? `, ${bible.elapsedSeconds}s` : ''})` : ''
+            }`
           );
         } else {
           const initialWords = countWords(workingDraft.assembledScript);
@@ -525,6 +530,7 @@ export function App() {
               language: activeForm.language,
               languageName: resolvedLang.geminiName,
               languageBcp47: resolvedLang.bcp47,
+              tone: activeForm.tone || 'dramatique',
               chapter: outline,
               totalChapters,
               globalPlanLines,
@@ -657,6 +663,51 @@ export function App() {
 
         updateStep('scenes', 'done', `${workingDraft.completedScenes.length} scènes prêtes`);
 
+        let finalScenes = workingDraft.completedScenes;
+        let visualsGenerated = 0;
+        let visualsFallback = 0;
+
+        if (autoVideo) {
+          const hasImageKey = Boolean(apiKeys.gemini?.trim());
+          if (hasImageKey) {
+            finalScenes = [...workingDraft.completedScenes];
+            for (let idx = 0; idx < finalScenes.length; idx++) {
+              if (pausedRef.current || controller.signal.aborted) return;
+              const sc = finalScenes[idx];
+              if (sc.generatedImageUrl) {
+                visualsGenerated += 1;
+                continue;
+              }
+              setGeneration((prev) => ({
+                ...prev,
+                phaseLabel: `Étape 3/3 : Visuel scène ${idx + 1}/${finalScenes.length}`,
+                currentMessage: `Génération du visuel de la scène ${String(sc.number).padStart(2, '0')}…`,
+                progressPercent: 90 + Math.round(((idx + 1) / Math.max(1, finalScenes.length)) * 9),
+              }));
+              try {
+                const imgRes = await generateSceneImage(
+                  {
+                    prompt: sc.imagePromptEn,
+                    aspectRatio: activeForm.aspectRatio,
+                  },
+                  controller.signal
+                );
+                if (imgRes?.imageUrl) {
+                  finalScenes[idx] = { ...sc, generatedImageUrl: imgRes.imageUrl };
+                  visualsGenerated += 1;
+                } else {
+                  visualsFallback += 1;
+                }
+              } catch {
+                // Solution de secours gratuite : la carte visuelle stylisée sera utilisée automatiquement
+                visualsFallback += 1;
+              }
+            }
+          } else {
+            visualsFallback = finalScenes.length;
+          }
+        }
+
         const now = new Date().toISOString();
         const newProject: StudioProject = {
           id: `proj-${Date.now()}`,
@@ -664,10 +715,11 @@ export function App() {
           updatedAt: now,
           topic: cleanTopic,
           duration: activeForm.duration,
-          sceneCountTarget: workingDraft.completedScenes.length,
+          sceneCountTarget: finalScenes.length,
           language: activeForm.language,
           customLanguageName: activeForm.customLanguageName.trim() || undefined,
           isRtl: resolvedLang.rtl,
+          tone: activeForm.tone || 'dramatique',
           visualStyle: activeForm.visualStyle,
           aspectRatio: activeForm.aspectRatio,
           title: bible.title,
@@ -680,7 +732,7 @@ export function App() {
           locations: bible.locations,
           chapters: workingDraft.completedChapters,
           assembledScript: workingDraft.assembledScript,
-          scenes: workingDraft.completedScenes,
+          scenes: finalScenes,
           selectedVoice: 'Charon',
           videoEngineId: activeForm.videoEngineId,
           nativeAudioEnabled: activeForm.nativeAudioEnabled,
@@ -696,9 +748,11 @@ export function App() {
           ...INITIAL_GENERATION,
           progressPercent: 100,
         });
-        setActiveTab('script');
+        setActiveTab(autoVideo ? 'montage' : 'script');
         notify(
-          `Projet « ${newProject.title} » généré : ${finalTotalWords.toLocaleString('fr-FR')} mots (~${formatReadableDurationFromWords(finalTotalWords)}).`
+          autoVideo
+            ? `Vidéo « ${newProject.title} » assemblée dans Montage (${visualsGenerated} visuel(s) IA${visualsFallback > 0 ? `, ${visualsFallback} carte(s) stylisée(s)` : ''}).`
+            : `Projet « ${newProject.title} » généré : ${finalTotalWords.toLocaleString('fr-FR')} mots (~${formatReadableDurationFromWords(finalTotalWords)}).`
         );
         window.scrollTo({ top: 0, behavior: 'smooth' });
       } catch (err) {
@@ -726,6 +780,7 @@ export function App() {
       }
     },
     [
+      apiKeys.gemini,
       form,
       notify,
       openUpgradeWithNotice,
@@ -741,6 +796,12 @@ export function App() {
     clearGenerationDraft();
     setSavedDraft(null);
     void runGenerationPipeline(null);
+  }, [runGenerationPipeline]);
+
+  const handleCreateFullVideo = useCallback(() => {
+    clearGenerationDraft();
+    setSavedDraft(null);
+    void runGenerationPipeline(null, { autoVideo: true });
   }, [runGenerationPipeline]);
 
   const handleResumeGeneration = useCallback(() => {
@@ -788,6 +849,7 @@ export function App() {
         sceneCountOverride: null,
         language: source.language,
         customLanguageName: source.customLanguageName || '',
+        tone: source.tone || 'dramatique',
         visualStyle: source.visualStyle,
         aspectRatio: source.aspectRatio,
         videoEngineId: source.videoEngineId || DEFAULT_VIDEO_ENGINE_ID,
@@ -978,6 +1040,25 @@ export function App() {
           sc.number === sceneNumber ? { ...sc, ...patch } : sc
         );
         return upsertProject(prev, { ...target, scenes: updatedScenes });
+      });
+    },
+    [activeProjectId]
+  );
+
+  const handleUpdateSingleScene = useCallback(
+    (sceneNumber: number, patch: Partial<SceneCard>) => {
+      if (!activeProjectId) return;
+      setProjects((prev) => {
+        const target = prev.find((p) => p.id === activeProjectId);
+        if (!target) return prev;
+        const updatedScenes = target.scenes.map((sc) =>
+          sc.number === sceneNumber ? { ...sc, ...patch } : sc
+        );
+        return upsertProject(prev, {
+          ...target,
+          scenes: updatedScenes,
+          updatedAt: new Date().toISOString(),
+        });
       });
     },
     [activeProjectId]
@@ -1433,6 +1514,7 @@ export function App() {
             form={form}
             onChangeForm={handleFormChange}
             onGenerate={handleGenerate}
+            onCreateFullVideo={handleCreateFullVideo}
             onPause={handlePauseGeneration}
             onCancel={handleCancelGeneration}
             onRetryStep={handleRetryFailedStep}
@@ -1503,6 +1585,7 @@ export function App() {
               onSaveSceneImage={handleSaveSceneImage}
               onUpdateProjectVideoSettings={handleUpdateProjectVideoSettings}
               onUpdateSceneVideoSettings={handleUpdateSceneVideoSettings}
+              onUpdateScene={handleUpdateSingleScene}
               onSaveThumbnailConcepts={handleSaveThumbnailConcepts}
               onNotify={notify}
             />
@@ -1520,9 +1603,13 @@ export function App() {
           activeProject ? (
             <MontageView
               project={activeProject}
+              apiKeys={apiKeys}
               userPlan={userPlan}
               onOpenUpgrade={openUpgradeWithNotice}
               onUpdateSubtitleStyle={handleUpdateSubtitleStyle}
+              onSaveSceneImage={handleSaveSceneImage}
+              onSavePublicationPack={handleSavePublicationPack}
+              onSaveThumbnailConcepts={handleSaveThumbnailConcepts}
               onNotify={notify}
             />
           ) : (

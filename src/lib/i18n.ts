@@ -31,19 +31,36 @@ export const CURRENCY_OPTIONS: ReadonlyArray<{
 const UI_LANG_STORAGE_KEY = 'studio_video_10plus_ui_lang_v1';
 const CURRENCY_STORAGE_KEY = 'studio_video_10plus_currency_v1';
 
+function getSafeStorage(): Storage | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return null;
+    }
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 export function detectBrowserUiLanguage(): UiLanguage {
-  if (typeof navigator === 'undefined') return 'en';
-  const raw = (navigator.language || navigator.languages?.[0] || 'en').toLowerCase();
-  if (raw.startsWith('fr')) return 'fr';
-  if (raw.startsWith('es')) return 'es';
-  if (raw.startsWith('pt')) return 'pt';
-  if (raw.startsWith('ar')) return 'ar';
+  try {
+    if (typeof navigator === 'undefined') return 'en';
+    const candidate = navigator.language || navigator.languages?.[0] || 'en';
+    const raw = typeof candidate === 'string' ? candidate.toLowerCase() : 'en';
+    if (raw.startsWith('fr')) return 'fr';
+    if (raw.startsWith('es')) return 'es';
+    if (raw.startsWith('pt')) return 'pt';
+    if (raw.startsWith('ar')) return 'ar';
+  } catch {
+    // ignore
+  }
   return 'en'; // repli automatique en anglais si non traduite
 }
 
 export function loadSavedUiLanguage(): UiLanguage {
   try {
-    const saved = window.localStorage.getItem(UI_LANG_STORAGE_KEY) as UiLanguage | null;
+    const storage = getSafeStorage();
+    const saved = storage?.getItem(UI_LANG_STORAGE_KEY) as UiLanguage | null;
     if (saved && UI_LANGUAGES.some((l) => l.code === saved)) return saved;
   } catch {
     // ignore
@@ -53,7 +70,8 @@ export function loadSavedUiLanguage(): UiLanguage {
 
 export function saveUiLanguage(lang: UiLanguage): void {
   try {
-    window.localStorage.setItem(UI_LANG_STORAGE_KEY, lang);
+    const storage = getSafeStorage();
+    storage?.setItem(UI_LANG_STORAGE_KEY, lang);
   } catch {
     // ignore
   }
@@ -114,7 +132,8 @@ export function detectBrowserCurrency(): CurrencyCode {
 
 export function loadSavedCurrency(): CurrencyCode {
   try {
-    const saved = window.localStorage.getItem(CURRENCY_STORAGE_KEY) as CurrencyCode | null;
+    const storage = getSafeStorage();
+    const saved = storage?.getItem(CURRENCY_STORAGE_KEY) as CurrencyCode | null;
     if (saved && CURRENCY_OPTIONS.some((c) => c.code === saved)) return saved;
   } catch {
     // ignore
@@ -124,7 +143,8 @@ export function loadSavedCurrency(): CurrencyCode {
 
 export function saveCurrency(currency: CurrencyCode): void {
   try {
-    window.localStorage.setItem(CURRENCY_STORAGE_KEY, currency);
+    const storage = getSafeStorage();
+    storage?.setItem(CURRENCY_STORAGE_KEY, currency);
   } catch {
     // ignore
   }

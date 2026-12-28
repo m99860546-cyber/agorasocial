@@ -334,34 +334,73 @@ export function loadGenerationDraft(): GenerationDraft | null {
   try {
     const raw = storage.getItem(DRAFT_STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (
       !parsed ||
       typeof parsed !== 'object' ||
-      !parsed.bible ||
-      typeof parsed.bible !== 'object' ||
-      !parsed.form ||
-      typeof parsed.form !== 'object'
+      Array.isArray(parsed)
     ) {
       return null;
     }
-    const bible = parsed.bible as Record<string, unknown>;
+    const draft = parsed as Record<string, unknown>;
+    if (
+      !draft.bible ||
+      typeof draft.bible !== 'object' ||
+      Array.isArray(draft.bible) ||
+      !draft.form ||
+      typeof draft.form !== 'object' ||
+      Array.isArray(draft.form)
+    ) {
+      return null;
+    }
+    const bible = draft.bible as Record<string, unknown>;
+    const rawForm = draft.form as Record<string, unknown>;
+    const safeDuration =
+      typeof rawForm.duration === 'number' && Number.isFinite(rawForm.duration) && rawForm.duration >= 1
+        ? rawForm.duration
+        : 3;
+    const completedChapters = normalizeChapters(draft.completedChapters);
+    const completedScenes = normalizeScenes(draft.completedScenes);
+    const bibleChapters = Array.isArray(bible.chapters)
+      ? bible.chapters.filter((ch): ch is GenerationDraft['bible']['chapters'][number] => Boolean(ch) && typeof ch === 'object')
+      : [];
     return {
-      ...(parsed as GenerationDraft),
+      ...(draft as unknown as GenerationDraft),
+      phase: draft.phase === 'scenes' ? 'scenes' : 'chapters',
+      totalPlannedChapters:
+        typeof draft.totalPlannedChapters === 'number' && Number.isFinite(draft.totalPlannedChapters) && draft.totalPlannedChapters >= 1
+          ? draft.totalPlannedChapters
+          : Math.max(1, bibleChapters.length),
+      totalPlannedScenes:
+        typeof draft.totalPlannedScenes === 'number' && Number.isFinite(draft.totalPlannedScenes) && draft.totalPlannedScenes >= 1
+          ? draft.totalPlannedScenes
+          : Math.max(1, typeof bible.sceneCount === 'number' ? bible.sceneCount : 10),
+      form: {
+        ...(rawForm as unknown as GenerationDraft['form']),
+        topic: typeof rawForm.topic === 'string' ? rawForm.topic : '',
+        duration: safeDuration,
+        language: typeof rawForm.language === 'string' && rawForm.language ? rawForm.language : 'fr',
+        visualStyle: VALID_STYLES.includes(rawForm.visualStyle as VisualStyle)
+          ? (rawForm.visualStyle as VisualStyle)
+          : 'realiste',
+        aspectRatio: VALID_RATIOS.includes(rawForm.aspectRatio as AspectRatio)
+          ? (rawForm.aspectRatio as AspectRatio)
+          : '16:9',
+      },
       bible: {
         title: typeof bible.title === 'string' ? bible.title : 'Brouillon sans titre',
         logline: typeof bible.logline === 'string' ? bible.logline : '',
         hook: typeof bible.hook === 'string' ? bible.hook : '',
         characters: normalizeCharacters(bible.characters),
         locations: normalizeLocations(bible.locations),
-        chapters: Array.isArray(bible.chapters) ? (bible.chapters as GenerationDraft['bible']['chapters']) : [],
-        targetWords: typeof bible.targetWords === 'number' ? bible.targetWords : 450,
-        sceneCount: typeof bible.sceneCount === 'number' ? bible.sceneCount : 10,
+        chapters: bibleChapters,
+        targetWords: typeof bible.targetWords === 'number' && Number.isFinite(bible.targetWords) ? bible.targetWords : 450,
+        sceneCount: typeof bible.sceneCount === 'number' && Number.isFinite(bible.sceneCount) ? bible.sceneCount : 10,
       },
-      completedChapters: normalizeChapters(parsed.completedChapters),
-      completedScenes: normalizeScenes(parsed.completedScenes),
-      rollingSummary: typeof parsed.rollingSummary === 'string' ? parsed.rollingSummary : '',
-      assembledScript: typeof parsed.assembledScript === 'string' ? parsed.assembledScript : '',
+      completedChapters,
+      completedScenes,
+      rollingSummary: typeof draft.rollingSummary === 'string' ? draft.rollingSummary : '',
+      assembledScript: typeof draft.assembledScript === 'string' ? draft.assembledScript : '',
     };
   } catch (err) {
     console.error('[Studio] Lecture du brouillon localStorage impossible :', err);

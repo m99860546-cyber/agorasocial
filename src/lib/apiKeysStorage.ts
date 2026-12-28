@@ -1,4 +1,5 @@
 import type { ExternalKeyProvider } from './videoEngines';
+import { cleanGeminiApiKey } from './geminiModels';
 
 export interface OptionalApiKeys {
   gemini: string;
@@ -24,9 +25,9 @@ function readStoredYoutubeKey(): string {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return '';
     const direct = window.localStorage.getItem(YOUTUBE_API_KEY_LOCAL_STORAGE_KEY);
-    if (typeof direct === 'string' && direct.trim()) return direct.trim();
+    if (typeof direct === 'string' && direct.trim()) return cleanGeminiApiKey(direct);
     const legacy = window.localStorage.getItem(LEGACY_YOUTUBE_KEY);
-    if (typeof legacy === 'string' && legacy.trim()) return legacy.trim();
+    if (typeof legacy === 'string' && legacy.trim()) return cleanGeminiApiKey(legacy);
   } catch {
     // ignore storage errors
   }
@@ -41,15 +42,17 @@ export function loadOptionalApiKeys(): OptionalApiKeys {
     }
     const raw = window.localStorage.getItem(KEYS_STORAGE_ID);
     if (!raw) return { ...EMPTY_OPTIONAL_KEYS, youtubeApiKey };
-    const parsed = JSON.parse(raw) as Partial<OptionalApiKeys>;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ...EMPTY_OPTIONAL_KEYS, youtubeApiKey };
+    }
+    const obj = parsed as Partial<OptionalApiKeys>;
     return {
-      gemini: typeof parsed.gemini === 'string' ? parsed.gemini.trim() : '',
-      fal: typeof parsed.fal === 'string' ? parsed.fal.trim() : '',
-      runway: typeof parsed.runway === 'string' ? parsed.runway.trim() : '',
-      openai: typeof parsed.openai === 'string' ? parsed.openai.trim() : '',
-      youtubeApiKey:
-        youtubeApiKey ||
-        (typeof parsed.youtubeApiKey === 'string' ? parsed.youtubeApiKey.trim() : ''),
+      gemini: cleanGeminiApiKey(obj.gemini),
+      fal: cleanGeminiApiKey(obj.fal),
+      runway: cleanGeminiApiKey(obj.runway),
+      openai: cleanGeminiApiKey(obj.openai),
+      youtubeApiKey: youtubeApiKey || cleanGeminiApiKey(obj.youtubeApiKey),
     };
   } catch {
     return { ...EMPTY_OPTIONAL_KEYS, youtubeApiKey };
@@ -58,12 +61,12 @@ export function loadOptionalApiKeys(): OptionalApiKeys {
 
 export function saveOptionalApiKeys(keys: OptionalApiKeys): boolean {
   try {
-    const cleanYoutube = typeof keys.youtubeApiKey === 'string' ? keys.youtubeApiKey.trim() : '';
+    const cleanYoutube = cleanGeminiApiKey(keys.youtubeApiKey);
     const sanitized = {
-      gemini: keys.gemini.trim(),
-      fal: keys.fal.trim(),
-      runway: keys.runway.trim(),
-      openai: keys.openai.trim(),
+      gemini: cleanGeminiApiKey(keys.gemini),
+      fal: cleanGeminiApiKey(keys.fal),
+      runway: cleanGeminiApiKey(keys.runway),
+      openai: cleanGeminiApiKey(keys.openai),
     };
     window.localStorage.setItem(KEYS_STORAGE_ID, JSON.stringify(sanitized));
     if (cleanYoutube) {

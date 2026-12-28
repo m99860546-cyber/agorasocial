@@ -29,8 +29,14 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const rtl = isUiRtl(uiLang);
 
   useEffect(() => {
-    document.documentElement.lang = uiLang;
-    document.documentElement.dir = rtl ? 'rtl' : 'ltr';
+    try {
+      if (typeof document !== 'undefined' && document.documentElement) {
+        document.documentElement.lang = uiLang;
+        document.documentElement.dir = rtl ? 'rtl' : 'ltr';
+      }
+    } catch {
+      // ignore
+    }
   }, [uiLang, rtl]);
 
   const setUiLang = (lang: UiLanguage) => {

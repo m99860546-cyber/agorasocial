@@ -152,8 +152,12 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-export function downloadTextFile(filename: string, content: string): void {
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+export function downloadTextFile(
+  filename: string,
+  content: string,
+  mimeType = 'text/plain;charset=utf-8'
+): void {
+  const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
@@ -405,8 +409,16 @@ export function reinjectAnchorsIntoScenes(
       const match = characters.find(
         (c) => c.name.toLowerCase() === rawName.trim().toLowerCase()
       );
-      if (match?.promptAnchorEn.trim()) {
-        parts.push(`Character consistency — ${match.name}: ${match.promptAnchorEn.trim()}`);
+      if (match) {
+        const extras = [
+          match.promptAnchorEn.trim(),
+          match.accessories?.trim() ? `distinctive accessories: ${match.accessories.trim()}` : '',
+        ]
+          .filter(Boolean)
+          .join(', ');
+        if (extras) {
+          parts.push(`Character consistency — ${match.name}: ${extras}`);
+        }
       }
     }
 
@@ -414,8 +426,17 @@ export function reinjectAnchorsIntoScenes(
       const locMatch = locations.find(
         (l) => l.name.toLowerCase() === scene.locationName.trim().toLowerCase()
       );
-      if (locMatch?.promptAnchorEn.trim()) {
-        parts.push(`Location consistency — ${locMatch.name}: ${locMatch.promptAnchorEn.trim()}`);
+      if (locMatch) {
+        const extras = [
+          locMatch.promptAnchorEn.trim(),
+          locMatch.colorPalette?.trim() ? `color palette: ${locMatch.colorPalette.trim()}` : '',
+          locMatch.lighting?.trim() ? `lighting: ${locMatch.lighting.trim()}` : '',
+        ]
+          .filter(Boolean)
+          .join(', ');
+        if (extras) {
+          parts.push(`Location consistency — ${locMatch.name}: ${extras}`);
+        }
       }
     }
 

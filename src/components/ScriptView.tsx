@@ -7,12 +7,15 @@ import {
   Loader2,
   Lock,
   Mic,
+  Pencil,
   Play,
   RefreshCw,
+  Save,
   Scissors,
   Sparkles,
   Square,
   Volume2,
+  X,
 } from 'lucide-react';
 import {
   VOICE_OPTIONS,
@@ -89,6 +92,9 @@ export const ScriptView: React.FC<ScriptViewProps> = ({
   const [isGeneratingPack, setIsGeneratingPack] = useState(false);
   const [packError, setPackError] = useState<string | null>(null);
   const [copiedPackKey, setCopiedPackKey] = useState<string | null>(null);
+  const [editingChapterIdx, setEditingChapterIdx] = useState<number | null>(null);
+  const [editingText, setEditingText] = useState('');
+  const [regenSingleChapterIdx, setRegenSingleChapterIdx] = useState<number | null>(null);
 
   const [speechVoices, setSpeechVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [voicesChecked, setVoicesChecked] = useState(false);
@@ -312,6 +318,7 @@ export const ScriptView: React.FC<ScriptViewProps> = ({
             language: project.language,
             languageName: resolvedLang.geminiName,
             languageBcp47: resolvedLang.bcp47,
+            tone: project.tone || 'dramatique',
             chapter: {
               index: i + 1,
               title: chTitle,
@@ -387,6 +394,92 @@ export const ScriptView: React.FC<ScriptViewProps> = ({
       words: 0,
       error: null,
     });
+  };
+
+  const handleStartEditChapter = (chapterIndex: number, text: string) => {
+    setEditingChapterIdx(chapterIndex);
+    setEditingText(cleanVoiceoverPart(text));
+  };
+
+  const handleCancelEditChapter = () => {
+    setEditingChapterIdx(null);
+    setEditingText('');
+  };
+
+  const handleSaveEditChapter = (chapterIndex: number) => {
+    const trimmed = editingText.trim();
+    if (!trimmed) {
+      onNotify('Le texte du chapitre ne peut pas être vide.', 'err');
+      return;
+    }
+    const updatedChapters = project.chapters.map((ch) =>
+      ch.index === chapterIndex
+        ? { ...ch, text: trimmed, wordCount: countWords(trimmed) }
+        : ch
+    );
+    const nextAssembled = assembleFluidScript(updatedChapters);
+    const nextWords = countWords(nextAssembled);
+    onSaveRegeneratedScript(updatedChapters, nextAssembled, nextWords);
+    setEditingChapterIdx(null);
+    setEditingText('');
+    onNotify(`Chapitre ${chapterIndex} enregistré (${nextWords.toLocaleString('fr-FR')} mots au total).`);
+  };
+
+  const handleRegenerateSingleChapter = async (chapter: ScriptChapter) => {
+    setRegenSingleChapterIdx(chapter.index);
+    try {
+      const totalChapters = Math.max(1, project.chapters.length);
+      const chapterPos = project.chapters.findIndex((c) => c.index === chapter.index);
+      const prevChapter = chapterPos > 0 ? project.chapters[chapterPos - 1] : null;
+      const globalPlanLines = project.chapters.map(
+        (c) => `${c.index}. ${c.title} — ${(c.summary || '').slice(0, 110)}`
+      );
+
+      const res = await generateScriptChapter({
+        title: project.title,
+        topic: project.topic,
+        language: project.language,
+        languageName: resolvedLang.geminiName,
+        languageBcp47: resolvedLang.bcp47,
+        tone: project.tone || 'dramatique',
+        chapter: {
+          index: chapter.index,
+          title: chapter.title,
+          summary: chapter.summary || chapter.title,
+          focus: chapter.summary || chapter.title,
+          targetWords: chapter.targetWords || 400,
+        },
+        totalChapters,
+        globalPlanLines,
+        characters: project.characters,
+        locations: project.locations,
+        previousTail: prevChapter ? cleanVoiceoverPart(prevChapter.text).slice(-1000) : '',
+        rollingSummary: project.logline || '',
+      });
+
+      const cleanPart = cleanVoiceoverPart(res.text);
+      const updatedChapters = project.chapters.map((ch) =>
+        ch.index === chapter.index
+          ? { ...ch, text: cleanPart, wordCount: countWords(cleanPart) }
+          : ch
+      );
+      const nextAssembled = assembleFluidScript(updatedChapters);
+      const nextWords = countWords(nextAssembled);
+      onSaveRegeneratedScript(updatedChapters, nextAssembled, nextWords);
+      if (editingChapterIdx === chapter.index) {
+        setEditingChapterIdx(null);
+        setEditingText('');
+      }
+      onNotify(`Chapitre ${chapter.index} régénéré (${countWords(cleanPart)} mots).`);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Impossible de régénérer ce chapitre.';
+      onNotify(msg, 'err');
+    } finally {
+      setRegenSingleChapterIdx(null);
+    }
   };
 
   const handleCopyPackBlock = async (key: string, text: string, label: string) => {
@@ -1037,6 +1130,30 @@ export const ScriptView: React.FC<ScriptViewProps> = ({
 
                     <button
                       type="button"
+                      disabled={editingChapterIdx === chapter.index}
+                      onClick={() => handleStartEditChapter(chapter.index, cleanText)}
+                      className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border-strong hover:border-gold/50 disabled:opacity-50 text-xs text-ivory transition-colors cursor-pointer"
+                    >
+                      <Pencil className="w-3.5 h-3.5 text-gold" />
+                      Modifier
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={regenSingleChapterIdx !== null || regenState.running}
+                      onClick={() => void handleRegenerateSingleChapter(chapter)}
+                      className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border-strong hover:border-gold/50 disabled:opacity-55 text-xs text-ivory transition-colors cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 text-gold ${
+                          regenSingleChapterIdx === chapter.index ? 'animate-spin' : ''
+                        }`}
+                      />
+                      {regenSingleChapterIdx === chapter.index ? 'Régén…' : 'Régénérer'}
+                    </button>
+
+                    <button
+                      type="button"
                       disabled={isLoading}
                       onClick={() => handleGenerateAudio(chapter.index, cleanText)}
                       className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-crimson/90 hover:bg-crimson disabled:opacity-60 text-xs font-medium text-ivory transition-colors cursor-pointer"
@@ -1090,14 +1207,49 @@ export const ScriptView: React.FC<ScriptViewProps> = ({
                   dir={isRtl ? 'rtl' : 'ltr'}
                   className={`px-5 sm:px-7 py-6 space-y-4 max-w-[74ch] ${isRtl ? 'text-right ml-auto' : 'text-left'}`}
                 >
-                  {paragraphs.map((para, i) => (
-                    <p
-                      key={i}
-                      className="text-[15px] sm:text-base text-ivory/90 leading-[1.85] font-sans"
-                    >
-                      {para}
-                    </p>
-                  ))}
+                  {editingChapterIdx === chapter.index ? (
+                    <div className="space-y-3">
+                      <textarea
+                        value={editingText}
+                        onChange={(e) => setEditingText(e.target.value)}
+                        rows={10}
+                        aria-label={`Modifier le texte du chapitre ${chapter.index}`}
+                        className="w-full rounded-xl bg-obsidian border border-gold/50 focus:border-gold px-4 py-3 text-[15px] text-ivory leading-[1.75] font-sans focus:outline-none"
+                      />
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-mono text-stone tabular-nums">
+                          {countWords(editingText)} mots · ~{formatReadableDurationFromWords(countWords(editingText))}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleCancelEditChapter}
+                            className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border-strong text-xs text-stone hover:text-ivory cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            Annuler
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSaveEditChapter(chapter.index)}
+                            className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-crimson hover:bg-crimson-hover text-xs font-semibold text-ivory cursor-pointer"
+                          >
+                            <Save className="w-3.5 h-3.5" />
+                            Enregistrer
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    paragraphs.map((para, i) => (
+                      <p
+                        key={i}
+                        className="text-[15px] sm:text-base text-ivory/90 leading-[1.85] font-sans"
+                      >
+                        {para}
+                      </p>
+                    ))
+                  )}
                 </div>
               </article>
             );

@@ -2,13 +2,15 @@ import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, type ContentListUnion, type GenerateContentResponse } from '@google/genai';
 import {
   DEFAULT_GEMINI_MODEL,
   FALLBACK_GEMINI_MODELS,
   GeminiModelError,
   callGeminiWithFallback,
+  cleanGeminiApiKey,
   extractApiErrorMessage,
+  extractHttpStatusCode,
   isModelNotFoundError,
 } from './src/lib/geminiModels.ts';
 import {
@@ -25,14 +27,7 @@ const IMAGE_MODEL = 'gemini-3.1-flash-lite-image';
 const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 
 const defaultAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
-
-const defaultAudioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
+  apiKey: cleanGeminiApiKey(process.env.GEMINI_API_KEY),
   apiVersion: 'v1beta',
   httpOptions: {
     headers: { 'User-Agent': 'aistudio-build' },
@@ -40,10 +35,8 @@ const defaultAudioAi = new GoogleGenAI({
 });
 
 function extractByokKey(req: Request): string {
-  const raw = req.header('x-byok-gemini-key');
-  if (typeof raw !== 'string') return '';
-  const trimmed = raw.trim();
-  return trimmed.length >= 20 ? trimmed : '';
+  const cleaned = cleanGeminiApiKey(req.header('x-byok-gemini-key'));
+  return cleaned.length >= 20 ? cleaned : '';
 }
 
 function getAiClient(req: Request): GoogleGenAI {
@@ -51,28 +44,59 @@ function getAiClient(req: Request): GoogleGenAI {
   if (!byok) return defaultAi;
   return new GoogleGenAI({
     apiKey: byok,
+    apiVersion: 'v1beta',
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 }
 
-function getAudioAiClient(req: Request): GoogleGenAI {
-  const byok = extractByokKey(req);
-  if (!byok) return defaultAudioAi;
-  return new GoogleGenAI({
-    apiKey: byok,
-    apiVersion: 'v1beta',
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+function readInlineDataPart(
+  response: GenerateContentResponse
+): { mimeType?: string; data?: string } | null {
+  const parts = response.candidates?.[0]?.content?.parts ?? [];
+  for (const part of parts) {
+    if (part.inlineData?.data) {
+      return {
+        mimeType: part.inlineData.mimeType,
+        data: part.inlineData.data,
+      };
+    }
+  }
+  return null;
+}
+
+function parseTimecodeSeconds(tc: string): number {
+  const parts = tc.split(':').map((p) => Number(p.trim()));
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts[0] || 0;
 }
 
 type DurationMinutes = number;
 type ScriptLanguage = string;
 type VisualStyle = 'realiste' | 'illustration' | 'semi-realiste';
 type AspectRatio = '16:9' | '9:16';
+type NarrativeTone = 'dramatique' | 'narratif' | 'documentaire' | 'suspense';
+
+const TONE_DIRECTIVES_EN: Record<NarrativeTone, string> = {
+  dramatique:
+    'Emotional dramatic tone: intense human stakes, psychological depth, poignant pauses, and a deeply moving climax.',
+  narratif:
+    'Classic oral storytelling tone: warm, vivid, captivating, fluent transitions, and satisfying narrative arc.',
+  documentaire:
+    'Investigative documentary tone: precise, grounded, objective tension, intriguing facts, and analytical pacing.',
+  suspense:
+    'High-suspense thriller tone: ominous tension, mystery clues, sharp twists, cliffhangers, and gripping atmosphere.',
+};
+
+function parseTone(raw: unknown): NarrativeTone {
+  if (raw === 'narratif' || raw === 'documentaire' || raw === 'suspense') return raw;
+  return 'dramatique';
+}
 
 const WORDS_PER_MINUTE = 150;
 const TARGET_WORDS_PER_CHAPTER = 400;
-const SCENE_BATCH_SIZE = 15;
+const SCENE_BATCH_SIZE = 6;
 
 function computeServerDurationConfig(
   rawDuration: number,
@@ -267,11 +291,11 @@ function parseAspectRatio(raw: unknown): AspectRatio {
 
 function ensureApiKey(req: Request, res: Response): boolean {
   const hasByok = Boolean(extractByokKey(req));
-  const hasServer = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim());
+  const hasServer = cleanGeminiApiKey(process.env.GEMINI_API_KEY).length >= 20;
   if (!hasByok && !hasServer) {
-    res.status(500).json({
+    res.status(400).json({
       error:
-        "Clé API Gemini absente. Configurez votre propre clé Gemini dans le mode BYOK ou définissez GEMINI_API_KEY côté serveur.",
+        'Clé API Gemini absente ou invalide. Ouvrez la section « Clés » (icône de clé dorée) et collez votre clé API Gemini avant de lancer la génération.',
     });
     return false;
   }
@@ -282,48 +306,50 @@ function mapGeminiError(err: unknown): { status: number; message: string } {
   const isModelErr = err instanceof GeminiModelError;
   const testedModel = isModelErr ? err.model : TEXT_MODEL;
   const rawMessage = isModelErr ? err.apiMessage : extractApiErrorMessage(err);
+  const statusCode = isModelErr ? err.statusCode : extractHttpStatusCode(err);
   const lower = rawMessage.toLowerCase();
-  const modelTag = ` [modèle : ${testedModel}]`;
-  const apiDetail = rawMessage ? ` Détail API : ${rawMessage.slice(0, 240)}` : '';
+  const httpLabel = statusCode ? `HTTP ${statusCode}` : 'HTTP inconnu';
+  const metaHeader = `[${httpLabel} · modèle : ${testedModel}]`;
+  const apiDetail = rawMessage ? ` Message API : ${rawMessage.slice(0, 320)}` : '';
 
-  if (lower.includes('api_key_invalid') || lower.includes('invalid api key') || lower.includes('401')) {
+  if (statusCode === 401 || lower.includes('api_key_invalid') || lower.includes('invalid api key')) {
     return {
       status: 401,
-      message: `Clé API Gemini invalide. Vérifiez GEMINI_API_KEY dans Settings > Secrets.${modelTag}${apiDetail}`,
+      message: `Clé API Gemini invalide. Vérifiez votre clé dans « Clés » ou GEMINI_API_KEY. ${metaHeader}${apiDetail}`,
     };
   }
-  if (lower.includes('permission_denied') || lower.includes('403')) {
+  if (statusCode === 403 || lower.includes('permission_denied')) {
     return {
       status: 403,
-      message: `Accès refusé par Gemini pour ce modèle. Vérifiez les permissions de votre clé API dans Settings > Secrets.${modelTag}${apiDetail}`,
+      message: `Accès refusé par Gemini pour ce modèle. ${metaHeader}${apiDetail}`,
     };
   }
   if (
+    statusCode === 429 ||
     lower.includes('resource_exhausted') ||
     lower.includes('quota') ||
-    lower.includes('429') ||
     lower.includes('billing')
   ) {
     return {
       status: 429,
-      message: `Quota Gemini atteint ou clé API payante requise pour ce modèle.${modelTag}${apiDetail}`,
+      message: `Quota Gemini atteint. ${metaHeader}${apiDetail}`,
     };
   }
-  if (isModelNotFoundError(err) || lower.includes('not_found') || lower.includes('404')) {
+  if (statusCode === 404 || isModelNotFoundError(err) || lower.includes('not_found')) {
     return {
       status: 404,
-      message: `Modèle introuvable ou indisponible (404). Dernier modèle testé : ${testedModel}.${apiDetail}`,
+      message: `Modèle introuvable ou indisponible. ${metaHeader}${apiDetail}`,
     };
   }
   if (lower.includes('fetch failed') || lower.includes('failed to fetch') || lower.includes('econnreset')) {
     return {
       status: 502,
-      message: `Coupure réseau lors de la communication avec Gemini.${modelTag}${apiDetail}`,
+      message: `Coupure réseau lors de la communication avec Gemini. ${metaHeader}${apiDetail}`,
     };
   }
   return {
-    status: 502,
-    message: `Erreur Gemini (dernier modèle testé : ${testedModel}) : ${rawMessage.slice(0, 260) || 'Erreur lors de la communication avec Gemini.'}`,
+    status: statusCode && statusCode >= 400 && statusCode <= 599 ? statusCode : 502,
+    message: `Erreur Gemini ${metaHeader}.${apiDetail || ' Erreur lors de la communication avec Gemini.'}`,
   };
 }
 
@@ -393,10 +419,62 @@ function withTextFallback<T>(invoke: (model: string) => Promise<T>): Promise<T> 
   );
 }
 
+const FAST_BIBLE_MODELS: ReadonlyArray<string> = [
+  'gemini-3.5-flash-lite',
+  TEXT_MODEL,
+];
+
+function isThinkingUnsupportedError(err: unknown): boolean {
+  const msg = String((err as { message?: unknown })?.message || err || '').toLowerCase();
+  return (
+    (msg.includes('400') || msg.includes('invalid') || msg.includes('unknown')) &&
+    (msg.includes('thinking') || msg.includes('thinkingbudget') || msg.includes('thinking_budget'))
+  );
+}
+
+async function generateFastBibleContent(
+  ai: GoogleGenAI,
+  contents: ContentListUnion,
+  config: Record<string, unknown>
+): Promise<{ text?: string; modelUsed: string }> {
+  let lastErr: unknown = null;
+  for (let i = 0; i < FAST_BIBLE_MODELS.length; i++) {
+    const model = FAST_BIBLE_MODELS[i];
+    try {
+      const res = await ai.models.generateContent({
+        model,
+        contents,
+        config: { ...config, thinkingConfig: { thinkingBudget: 0 } },
+      });
+      return { text: res.text, modelUsed: model };
+    } catch (err) {
+      if (isThinkingUnsupportedError(err)) {
+        try {
+          const resRetry = await ai.models.generateContent({
+            model,
+            contents,
+            config,
+          });
+          return { text: resRetry.text, modelUsed: model };
+        } catch (retryErr) {
+          lastErr = retryErr;
+        }
+      } else {
+        lastErr = err;
+      }
+      const canFallback = i < FAST_BIBLE_MODELS.length - 1;
+      if (!canFallback) {
+        throw lastErr;
+      }
+    }
+  }
+  throw lastErr;
+}
+
 function buildConsistentPrompt(params: {
   basePrompt: string;
-  characters: Array<{ name: string; promptAnchorEn: string }>;
-  locations: Array<{ name: string; promptAnchorEn: string }>;
+  characters: Array<{ name: string; promptAnchorEn: string; accessories?: string }>;
+  locations: Array<{ name: string; promptAnchorEn: string; colorPalette?: string; lighting?: string }>;
   characterNamesPresent: string[];
   locationName: string;
   visualStyle: VisualStyle;
@@ -413,10 +491,12 @@ function buildConsistentPrompt(params: {
     const charObj = params.characters.find(
       (c) => c.name.toLowerCase() === rawName.trim().toLowerCase()
     );
-    if (charObj && charObj.promptAnchorEn.trim()) {
+    if (charObj) {
       const anchor = charObj.promptAnchorEn.trim();
-      if (!lowerBase.includes(anchor.slice(0, 28).toLowerCase())) {
-        parts.push(`Character consistency — ${charObj.name}: ${anchor}`);
+      const acc = charObj.accessories?.trim();
+      const extras = [anchor, acc ? `distinctive accessories: ${acc}` : ''].filter(Boolean).join(', ');
+      if (extras && (!anchor || !lowerBase.includes(anchor.slice(0, 28).toLowerCase()))) {
+        parts.push(`Character consistency — ${charObj.name}: ${extras}`);
       }
     }
   }
@@ -426,10 +506,17 @@ function buildConsistentPrompt(params: {
     const locObj = params.locations.find(
       (l) => l.name.toLowerCase() === params.locationName.trim().toLowerCase()
     );
-    if (locObj && locObj.promptAnchorEn.trim()) {
+    if (locObj) {
       const anchor = locObj.promptAnchorEn.trim();
-      if (!lowerBase.includes(anchor.slice(0, 28).toLowerCase())) {
-        parts.push(`Location consistency — ${locObj.name}: ${anchor}`);
+      const extras = [
+        anchor,
+        locObj.colorPalette?.trim() ? `color palette: ${locObj.colorPalette.trim()}` : '',
+        locObj.lighting?.trim() ? `lighting: ${locObj.lighting.trim()}` : '',
+      ]
+        .filter(Boolean)
+        .join(', ');
+      if (extras && (!anchor || !lowerBase.includes(anchor.slice(0, 28).toLowerCase()))) {
+        parts.push(`Location consistency — ${locObj.name}: ${extras}`);
       }
     }
   }
@@ -454,7 +541,7 @@ function buildConsistentPrompt(params: {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '8mb' }));
+  app.use(express.json({ limit: '20mb' }));
 
   // 1. Santé serveur
   app.get('/api/studio/health', (_req: Request, res: Response) => {
@@ -465,7 +552,6 @@ async function startServer() {
   app.post('/api/studio/bible', async (req: Request, res: Response) => {
     if (!ensureApiKey(req, res)) return;
     const ai = getAiClient(req);
-    const audioAi = getAudioAiClient(req);
     try {
       const topic = typeof req.body?.topic === 'string' ? req.body.topic.trim() : '';
       if (topic.length < 8 || topic.length > 2000) {
@@ -476,124 +562,105 @@ async function startServer() {
       }
       const duration = parseDuration(req.body?.duration);
       const lang = resolveServerLanguageLabel(req.body as Record<string, unknown>);
+      const tone = parseTone(req.body?.tone);
       const visualStyle = parseVisualStyle(req.body?.visualStyle);
       const aspectRatio = parseAspectRatio(req.body?.aspectRatio);
       const cfg = computeServerDurationConfig(duration, req.body?.sceneCountOverride ?? req.body?.sceneCount);
       const totalChapters = cfg.chapterWords.length;
       const firstOutlineBatchCount = Math.min(totalChapters, 20);
+      const bibleStartedAt = Date.now();
 
-      const interaction = await withTextFallback((model) =>
-        ai.interactions.create({
-          model,
-          system_instruction:
-            `Tu es un directeur artistique et scénariste senior spécialisé dans les vidéos narrées (courtes de 1 à 5 minutes comme très longues de 10 à 120 minutes : histoires, drames psychologiques, secrets de famille, mystères réalistes). ` +
-            `Tu construis des fiches visuelles ultra-cohérentes qui seront réinjectées mot pour mot dans des générateurs d'images afin de garder exactement les mêmes visages, coiffures et vêtements d'une scène à l'autre. ` +
-            `STRICT LANGUAGE RULE: Write ALL narrative fields (title, logline, hook, chapter titles/summaries/focus, character role/age/facialTraits/hairstyle/wardrobe, location description/atmosphere) EXCLUSIVELY in ${lang.targetName}, using natural idiomatic oral storytelling phrasing. ` +
-            `VISUAL PROMPT RULE: ALL promptAnchorEn fields MUST ALWAYS remain strictly in precise, concrete visual English (regardless of script language).`,
-          input:
-            `Story topic: ${topic}\n` +
-            `Target language for title, story & chapter titles: ${lang.targetName}\n` +
-            `Target duration: ${cfg.duration} minutes (~${cfg.targetWords} words total)\n` +
-            `Total planned chapters: ${totalChapters} (${cfg.isSingleShot ? '1 complete short story script' : '~400 words per chapter'})\n` +
-            `Visual style (English): ${VISUAL_STYLE_EN[visualStyle]}\n` +
-            `Format: ${aspectRatio}\n\n` +
-            `Generate:\n` +
-            `1. A gripping dramatic title (in ${lang.targetName}).\n` +
-            `2. A short 2-sentence logline (in ${lang.targetName}).\n` +
-            `3. A 15-second voice-over hook (in ${lang.targetName}).\n` +
-            `4. Exactly 3 to 4 main characters with distinct fixed visual descriptions (promptAnchorEn strictly in English).\n` +
-            `5. Exactly 3 to 4 key locations with recurring architecture, colors and lighting (promptAnchorEn strictly in English).\n` +
-            `6. Numbered narrative outline for chapters 1 to ${firstOutlineBatchCount} out of ${totalChapters} total chapters (pacing arc across the FULL ${totalChapters}-chapter story, strictly in ${lang.targetName}).` +
-            (totalChapters === 1
-              ? ` Since this is a short ${cfg.duration}-minute video, chapter 1 covers the complete arc (hook, tension, twist, ending).`
-              : totalChapters > firstOutlineBatchCount
-                ? ` Note: chapters ${firstOutlineBatchCount + 1} to ${totalChapters} will be planned next, so do NOT conclude the story at chapter ${firstOutlineBatchCount}.`
-                : ` Make sure chapter ${totalChapters} delivers a complete, memorable resolution.`),
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
-              type: 'object',
-              properties: {
-                title: { type: 'string' },
-                logline: { type: 'string' },
-                hook: { type: 'string' },
-                characters: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      id: { type: 'string' },
-                      name: { type: 'string' },
-                      role: { type: 'string' },
-                      age: { type: 'string' },
-                      facialTraits: { type: 'string' },
-                      hairstyle: { type: 'string' },
-                      wardrobe: { type: 'string' },
-                      promptAnchorEn: {
-                        type: 'string',
-                        description:
-                          'Exact recurring English physical description: age, ethnicity/skin tone, face shape, eyes, hair, exact recurring outfit and colors.',
-                      },
-                    },
-                    required: [
-                      'id',
-                      'name',
-                      'role',
-                      'age',
-                      'facialTraits',
-                      'hairstyle',
-                      'wardrobe',
-                      'promptAnchorEn',
-                    ],
+      const fastBibleRes = await generateFastBibleContent(
+        ai,
+        `Story topic: ${topic}\n` +
+          `Target language: ${lang.targetName}\n` +
+          `Narrative tone: ${tone} (${TONE_DIRECTIVES_EN[tone]})\n` +
+          `Target duration: ${cfg.duration} min (~${cfg.targetWords} words), ${totalChapters} chapters\n` +
+          `Visual style (English): ${VISUAL_STYLE_EN[visualStyle]} | Format: ${aspectRatio}\n\n` +
+          `Return COMPACT JSON (1-2 concise sentences MAX per field):\n` +
+          `1. title, logline (1-2 sentences), hook (punchy 5s opening) in ${lang.targetName}.\n` +
+          `2. characters: 2 to 4 MAX main characters (role, age, facialTraits, hairstyle, wardrobe, accessories in ${lang.targetName}; promptAnchorEn strictly in concise English).\n` +
+          `3. locations: 2 to 3 MAX key locations (description, colorPalette, lighting, atmosphere in ${lang.targetName}; promptAnchorEn strictly in concise English).\n` +
+          `4. chapters: numbered outline 1 to ${firstOutlineBatchCount} of ${totalChapters} (short title, 1-sentence summary, short focus in ${lang.targetName}).` +
+          (totalChapters === 1
+            ? ` Chapter 1 covers the complete arc.`
+            : totalChapters > firstOutlineBatchCount
+              ? ` Do NOT conclude at chapter ${firstOutlineBatchCount}.`
+              : ` Chapter ${totalChapters} delivers a complete resolution.`),
+        {
+          systemInstruction:
+            `Fast senior story architect. Write narrative fields strictly in ${lang.targetName}. ` +
+            `Write promptAnchorEn strictly in concise visual English. ` +
+            `HARD LIMITS: max 4 characters, max 3 locations, 1 to 2 short sentences per field, zero fluff.`,
+          responseMimeType: 'application/json',
+          responseJsonSchema: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              logline: { type: 'string' },
+              hook: { type: 'string' },
+              characters: {
+                type: 'array',
+                maxItems: 4,
+                items: {
+                  type: 'object',
+                  properties: {
+                    id: { type: 'string' },
+                    name: { type: 'string' },
+                    role: { type: 'string' },
+                    age: { type: 'string' },
+                    facialTraits: { type: 'string' },
+                    hairstyle: { type: 'string' },
+                    wardrobe: { type: 'string' },
+                    accessories: { type: 'string' },
+                    promptAnchorEn: { type: 'string' },
                   },
-                },
-                locations: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      id: { type: 'string' },
-                      name: { type: 'string' },
-                      description: { type: 'string' },
-                      atmosphere: { type: 'string' },
-                      promptAnchorEn: {
-                        type: 'string',
-                        description:
-                          'Exact recurring English visual description of architecture, textures, key props, color palette, and lighting.',
-                      },
-                    },
-                    required: ['id', 'name', 'description', 'atmosphere', 'promptAnchorEn'],
-                  },
-                },
-                chapters: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      index: { type: 'integer' },
-                      title: { type: 'string' },
-                      summary: { type: 'string' },
-                      focus: { type: 'string' },
-                    },
-                    required: ['index', 'title', 'summary', 'focus'],
-                  },
+                  required: ['name', 'role', 'age', 'facialTraits', 'wardrobe', 'promptAnchorEn'],
                 },
               },
-              required: ['title', 'logline', 'hook', 'characters', 'locations', 'chapters'],
+              locations: {
+                type: 'array',
+                maxItems: 3,
+                items: {
+                  type: 'object',
+                  properties: {
+                    id: { type: 'string' },
+                    name: { type: 'string' },
+                    description: { type: 'string' },
+                    colorPalette: { type: 'string' },
+                    lighting: { type: 'string' },
+                    atmosphere: { type: 'string' },
+                    promptAnchorEn: { type: 'string' },
+                  },
+                  required: ['name', 'description', 'atmosphere', 'promptAnchorEn'],
+                },
+              },
+              chapters: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    index: { type: 'integer' },
+                    title: { type: 'string' },
+                    summary: { type: 'string' },
+                    focus: { type: 'string' },
+                  },
+                  required: ['index', 'title', 'summary', 'focus'],
+                },
+              },
             },
+            required: ['title', 'logline', 'hook', 'characters', 'locations', 'chapters'],
           },
-        })
+        }
       );
 
       const parsed = safeJsonParse<Record<string, unknown> | null>(
-        interaction.output_text,
+        fastBibleRes.text,
         null
       );
       if (!parsed || !Array.isArray(parsed.characters) || !Array.isArray(parsed.chapters)) {
         res.status(502).json({
-          error: 'La structure des fiches retournée par Gemini est incomplète. Veuillez réessayer.',
+          error: `Structure incomplète retournée (Modèle : ${fastBibleRes.modelUsed}). Veuillez réessayer cette étape.`,
         });
         return;
       }
@@ -629,7 +696,6 @@ async function startServer() {
         });
       }
 
-      // Pour les vidéos très longues (> 20 chapitres, ex. 60 à 120 min), génère la suite du plan par lots de 20
       for (let start = firstOutlineBatchCount; start < totalChapters; start += 20) {
         const end = Math.min(totalChapters, start + 20);
         const isLastBatch = end === totalChapters;
@@ -639,25 +705,24 @@ async function startServer() {
           .join('\n');
 
         const nextOutlineRes = await withTextFallback((model) =>
-          ai.interactions.create({
+          ai.models.generateContent({
             model,
-            system_instruction:
-              `Continue the numbered chapter outline exclusively in ${lang.targetName}. ` +
-              `Ensure escalating dramatic tension, fresh twists, zero repetition, and exact sequential numbering.`,
-            input:
+            contents:
               `Title: ${String(parsed.title || '')}\n` +
               `Logline: ${String(parsed.logline || '')}\n` +
+              `Tone: ${tone}\n` +
               `Total chapters: ${totalChapters} (${cfg.duration} min)\n` +
               `Recent planned chapters:\n${previousPlanDigest}\n\n` +
               `Generate chapters ${start + 1} to ${end}. ` +
               (isLastBatch
                 ? `Chapter ${totalChapters} MUST deliver the final revelation/aftermath and complete resolution.`
                 : `Do NOT conclude the story yet; build toward the final arc at chapter ${totalChapters}.`),
-            store: false,
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: {
+            config: {
+              systemInstruction:
+                `Continue the numbered chapter outline exclusively in ${lang.targetName}. ` +
+                `Ensure escalating dramatic tension, fresh twists, zero repetition, and exact sequential numbering.`,
+              responseMimeType: 'application/json',
+              responseJsonSchema: {
                 type: 'object',
                 properties: {
                   chapters: {
@@ -681,7 +746,7 @@ async function startServer() {
         );
 
         const nextParsed = safeJsonParse<{ chapters?: Array<Record<string, unknown>> }>(
-          nextOutlineRes.output_text,
+          nextOutlineRes.text,
           { chapters: [] }
         );
         const rawBatch = Array.isArray(nextParsed.chapters) ? nextParsed.chapters : [];
@@ -701,7 +766,7 @@ async function startServer() {
         title: String(parsed.title || 'Histoire sans titre'),
         logline: String(parsed.logline || ''),
         hook: String(parsed.hook || ''),
-        characters: (parsed.characters as Array<Record<string, unknown>>).map((c, i) => ({
+        characters: (parsed.characters as Array<Record<string, unknown>>).slice(0, 4).map((c, i) => ({
           id: String(c.id || `char-${i + 1}`),
           name: String(c.name || `Personnage ${i + 1}`),
           role: String(c.role || ''),
@@ -709,13 +774,16 @@ async function startServer() {
           facialTraits: String(c.facialTraits || ''),
           hairstyle: String(c.hairstyle || ''),
           wardrobe: String(c.wardrobe || ''),
+          accessories: String(c.accessories || ''),
           promptAnchorEn: String(c.promptAnchorEn || ''),
         })),
-        locations: (Array.isArray(parsed.locations) ? parsed.locations : []).map(
+        locations: (Array.isArray(parsed.locations) ? parsed.locations : []).slice(0, 3).map(
           (l: Record<string, unknown>, i: number) => ({
             id: String(l.id || `loc-${i + 1}`),
             name: String(l.name || `Lieu ${i + 1}`),
             description: String(l.description || ''),
+            colorPalette: String(l.colorPalette || ''),
+            lighting: String(l.lighting || ''),
             atmosphere: String(l.atmosphere || ''),
             promptAnchorEn: String(l.promptAnchorEn || ''),
           })
@@ -723,6 +791,8 @@ async function startServer() {
         chapters: collectedOutline,
         targetWords: cfg.targetWords,
         sceneCount: cfg.sceneCount,
+        modelUsed: fastBibleRes.modelUsed,
+        elapsedSeconds: Math.max(1, Math.round((Date.now() - bibleStartedAt) / 1000)),
       });
     } catch (err) {
       const mapped = mapGeminiError(err);
@@ -735,11 +805,11 @@ async function startServer() {
   app.post('/api/studio/script-chapter', async (req: Request, res: Response) => {
     if (!ensureApiKey(req, res)) return;
     const ai = getAiClient(req);
-    const audioAi = getAudioAiClient(req);
     try {
       const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
       const topic = typeof req.body?.topic === 'string' ? req.body.topic.trim() : '';
       const lang = resolveServerLanguageLabel(req.body as Record<string, unknown>);
+      const tone = parseTone(req.body?.tone);
       const chapter = req.body?.chapter as {
         index?: number;
         title?: string;
@@ -778,7 +848,7 @@ async function startServer() {
         .slice(0, 6)
         .map(
           (c: Record<string, unknown>) =>
-            `- ${String(c.name || '')} (${String(c.age || '')}, ${String(c.role || '')}): ${String(c.wardrobe || '')}`
+            `- ${String(c.name || '')} (${String(c.age || '')}, ${String(c.role || '')}): ${String(c.wardrobe || '')}${c.accessories ? `, ${String(c.accessories)}` : ''}`
         )
         .join('\n');
 
@@ -786,7 +856,7 @@ async function startServer() {
         .slice(0, 6)
         .map(
           (l: Record<string, unknown>) =>
-            `- ${String(l.name || '')}: ${String(l.description || '')}`
+            `- ${String(l.name || '')}: ${String(l.description || '')}${l.atmosphere ? ` (${String(l.atmosphere)})` : ''}`
         )
         .join('\n');
 
@@ -799,37 +869,39 @@ async function startServer() {
         ? `Short cumulative summary of chapters already written (max 5 lines — DO NOT repeat or re-introduce these events):\n${rollingSummary}\n\n`
         : '';
 
-      const interaction = await withTextFallback((model) =>
-        ai.interactions.create({
+      const response = await withTextFallback((model) =>
+        ai.models.generateContent({
           model,
-          system_instruction:
-            `Tu es un narrateur et conteur d'élite pour des récits dramatiques et histoires de secrets (de 1 minute à 120 minutes). ` +
-            `${langInstruction} ` +
-            `RÈGLES ABSOLUES : ` +
-            `1. Écris UNIQUEMENT le texte continu lu en voix off (style roman audio fluide). ` +
-            `2. AUCUN titre, AUCUN intertitre, AUCUN "Chapitre", "Partie", "Étape", "Introduction" ou numéro, AUCUN markdown (#, **), AUCUNE didascalie, AUCUN crochet [...], AUCUN dialogue direct avec tirets ou nom devant une réplique (rapporte toujours les paroles en discours indirect narré). ` +
-            `3. Ne résume jamais et ne répète jamais ce qui figure déjà dans le résumé cumulatif. Assure une continuité invisible comme un seul récit d'un seul tenant. ` +
-            `4. ${isFinalPart ? "Apporte une vraie conclusion mémorable, émotionnelle et complète." : "Ne conclus surtout pas l'histoire ici : laisse le récit ouvert et en pleine lancée pour le chapitre suivant."} ` +
-            `5. LONGUEUR IMPÉRATIVE : écris environ ${targetWords} mots (minimum strict ${Math.round(targetWords * 0.92)} mots).`,
-          input:
+          contents:
             `Titre du projet : ${title}\n` +
-            `Idée de base : ${topic}\n\n` +
+            `Idée de base : ${topic}\n` +
+            `Ton : ${tone}\n\n` +
             `Personnages :\n${charSummary}\n\n` +
             `Lieux :\n${locSummary}\n\n` +
             planBlock +
             rollingSummaryBlock +
             (previousTail && !isFirstPart
               ? `Dernières phrases du chapitre précédent (enchaîne DIRECTEMENT après, sans répéter ni reformuler ces phrases) :\n"""${previousTail}"""\n\n`
-              : `C'est le TOUT DÉBUT de la vidéo : accroche immédiatement l'auditeur dès les 15 premières secondes avec une scène forte, un mystère concret et une tension immédiate.\n\n`) +
+              : `C'est le TOUT DÉBUT de la vidéo : frappe fort dès les 5 premières secondes avec une accroche concrète, mystérieuse et une tension immédiate.\n\n`) +
             `Chapitre ${chapterIndex} sur ${totalChapters} — ${chapter.title}\n` +
             `Objectif narratif : ${chapter.summary || ''}\n` +
             `Angle & tension : ${chapter.focus || ''}\n` +
             `Longueur visée : environ ${targetWords} mots (minimum ${Math.round(targetWords * 0.92)} mots). Commence directement par la première phrase de narration.`,
-          store: false,
+          config: {
+            systemInstruction:
+              `Tu es un narrateur et conteur d'élite pour des récits dramatiques (de 1 minute à 120 minutes). ` +
+              `${langInstruction} ${TONE_DIRECTIVES_EN[tone]} ` +
+              `RÈGLES ABSOLUES : ` +
+              `1. Écris UNIQUEMENT le texte continu lu en voix off, ponctué pour une lecture orale naturelle. ` +
+              `2. AUCUN titre, AUCUN intertitre, AUCUN markdown (#, **), AUCUNE indication technique ni didascalie, AUCUN crochet [...], AUCUN dialogue direct avec tirets. ` +
+              `3. Accroche forte dans les 5 premières secondes (au chapitre 1), montée dramatique, rebondissements concrets, zéro répétition. ` +
+              `4. ${isFinalPart ? 'Apporte une vraie conclusion marquante, émotionnelle et complète.' : "Ne conclus surtout pas l'histoire ici."} ` +
+              `5. LONGUEUR IMPÉRATIVE : écris environ ${targetWords} mots (minimum strict ${Math.round(targetWords * 0.92)} mots).`,
+          },
         })
       );
 
-      let text = stripOpeningOverlap(previousTail, cleanNarrationText(interaction.output_text || ''));
+      let text = stripOpeningOverlap(previousTail, cleanNarrationText(response.text || ''));
 
       if (!text) {
         res.status(502).json({
@@ -838,7 +910,6 @@ async function startServer() {
         return;
       }
 
-      // Continuation automatique si le bloc est trop court (< 90% de la cible)
       const maxContinuations = targetWords <= 250 ? 1 : 2;
       for (let attempt = 0; attempt < maxContinuations; attempt++) {
         const currentWords = countWords(text);
@@ -846,19 +917,20 @@ async function startServer() {
 
         const missing = Math.max(80, targetWords - currentWords);
         const cont = await withTextFallback((model) =>
-          ai.interactions.create({
+          ai.models.generateContent({
             model,
-            system_instruction:
-              `${langInstruction} Poursuis directement ce passage de voix off en ajoutant environ ${missing} mots d'immersion, de détails concrets, de tension psychologique et de progression narrative. ` +
-              `Aucun titre, aucun "Chapitre" ou "Partie", aucune didascalie, aucun markdown, aucun dialogue direct avec tirets. ` +
-              `Ne répète pas les dernières phrases données : écris uniquement la suite fluide.${
-                isFinalPart ? ' Termine sur une vraie chute émotionnelle.' : " Ne conclus pas l'histoire."
-              }`,
-            input: `Chapitre ${chapterIndex}/${totalChapters} — suite demandée immédiatement après :\n"""${text.slice(-900)}"""`,
-            store: false,
+            contents: `Chapitre ${chapterIndex}/${totalChapters} — suite demandée immédiatement après :\n"""${text.slice(-900)}"""`,
+            config: {
+              systemInstruction:
+                `${langInstruction} Poursuis directement ce passage de voix off en ajoutant environ ${missing} mots d'immersion, de détails concrets, de tension psychologique et de progression narrative. ` +
+                `Aucun titre, aucune didascalie, aucun markdown, aucun dialogue direct avec tirets. ` +
+                `Ne répète pas les dernières phrases données.${
+                  isFinalPart ? ' Termine sur une vraie chute émotionnelle.' : " Ne conclus pas l'histoire."
+                }`,
+            },
           })
         );
-        const extra = stripOpeningOverlap(text, cleanNarrationText(cont.output_text || ''));
+        const extra = stripOpeningOverlap(text, cleanNarrationText(cont.text || ''));
         if (extra) {
           text = `${text}\n\n${extra}`;
         } else {
@@ -866,23 +938,23 @@ async function startServer() {
         }
       }
 
-      // Mise à jour compacte du résumé cumulatif (5 lignes max) pour préserver la mémoire sur 30 à 120 minutes
       let nextRollingSummary = rollingSummary;
       if (!isFinalPart && totalChapters >= 2) {
         try {
           const sumRes = await withTextFallback((model) =>
-            ai.interactions.create({
+            ai.models.generateContent({
               model,
-              system_instruction:
-                `Merge the existing story summary with the newly written chapter into a tight cumulative summary in ${lang.targetName} (or concise French/English). ` +
-                `STRICT LIMIT: MAXIMUM 5 short lines total (under 500 characters). Keep only key revelations, character state, locations, and unresolved clues.`,
-              input:
+              contents:
                 `Previous summary:\n${rollingSummary || '(none yet)'}\n\n` +
                 `Chapter ${chapterIndex}/${totalChapters} (${chapter.title}):\n${text.slice(0, 2600)}`,
-              store: false,
+              config: {
+                systemInstruction:
+                  `Merge the existing story summary with the newly written chapter into a tight cumulative summary in ${lang.targetName}. ` +
+                  `STRICT LIMIT: MAXIMUM 5 short lines total (under 500 characters).`,
+              },
             })
           );
-          const candidate = (sumRes.output_text || '')
+          const candidate = (sumRes.text || '')
             .replace(/\r\n/g, '\n')
             .split('\n')
             .map((l) => l.trim())
@@ -912,19 +984,18 @@ async function startServer() {
     }
   });
 
-  // 4a. Découpage par lots de 15 scènes (utilisé par le client pour les vidéos courtes à 120 min sans blocage)
+  // 4a. Découpage par lots de 6 scènes
   app.post('/api/studio/scenes-batch', async (req: Request, res: Response) => {
     if (!ensureApiKey(req, res)) return;
     const ai = getAiClient(req);
-    const audioAi = getAudioAiClient(req);
     try {
       const visualStyle = parseVisualStyle(req.body?.visualStyle);
       const aspectRatio = parseAspectRatio(req.body?.aspectRatio);
       const characters = Array.isArray(req.body?.characters)
-        ? (req.body.characters as Array<{ name: string; promptAnchorEn: string }>)
+        ? (req.body.characters as Array<{ name: string; promptAnchorEn: string; accessories?: string }>)
         : [];
       const locations = Array.isArray(req.body?.locations)
-        ? (req.body.locations as Array<{ name: string; promptAnchorEn: string }>)
+        ? (req.body.locations as Array<{ name: string; promptAnchorEn: string; colorPalette?: string; lighting?: string }>)
         : [];
       const rawBatch = Array.isArray(req.body?.batch)
         ? (req.body.batch as Array<{
@@ -941,36 +1012,39 @@ async function startServer() {
       }
 
       const charListText = characters
-        .map((c) => `- ${c.name}: ${c.promptAnchorEn}`)
+        .map(
+          (c) =>
+            `- ${c.name}: ${c.promptAnchorEn}${c.accessories ? ` | accessories: ${c.accessories}` : ''}`
+        )
         .join('\n');
       const locListText = locations
-        .map((l) => `- ${l.name}: ${l.promptAnchorEn}`)
+        .map(
+          (l) =>
+            `- ${l.name}: ${l.promptAnchorEn}${l.colorPalette ? ` | palette: ${l.colorPalette}` : ''}${l.lighting ? ` | lighting: ${l.lighting}` : ''}`
+        )
         .join('\n');
 
       const batchInput = rawBatch
-        .map((c) => `Scene ${c.number}: "${String(c.scriptExcerpt || '').slice(0, 420)}"`)
+        .map((c) => `Scene ${c.number} (${c.timecodeStart}–${c.timecodeEnd}): "${String(c.scriptExcerpt || '').slice(0, 420)}"`)
         .join('\n');
 
-      const interaction = await withTextFallback((model) =>
-        ai.interactions.create({
+      const response = await withTextFallback((model) =>
+        ai.models.generateContent({
           model,
-          system_instruction:
-            `You are a cinematic storyboard director preparing image prompts in ENGLISH for CapCut editing. ` +
-            `For every numbered scene below, return a JSON object with an array "scenes". ` +
-            `Use ONLY exact character names from the Character Bible and exact location names from the Location Bible when they appear. ` +
-            `Write imagePromptEn STRICTLY in vivid, detailed English describing action, facial expression, emotion, camera framing, lighting, props, and atmosphere, styled as: ${VISUAL_STYLE_EN[visualStyle]}. ` +
-            `Do NOT include text overlays or subtitles in prompts. ` +
-            `For cameraMotion, pick strictly one of: "Zoom lent avant", "Zoom arrière", "Panoramique gauche → droite", "Panoramique droite → gauche".`,
-          input:
+          contents:
             `CHARACTER BIBLE (fixed visual anchors):\n${charListText}\n\n` +
             `LOCATION BIBLE (fixed visual anchors):\n${locListText}\n\n` +
             `ASPECT RATIO: ${aspectRatio}\n\n` +
             `SCENES TO VISUALIZE:\n${batchInput}`,
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
+          config: {
+            systemInstruction:
+              `You are a cinematic storyboard director preparing image/video prompts in ENGLISH and concise French editing hints. ` +
+              `Use ONLY exact character names from the Character Bible and exact location names from the Location Bible. ` +
+              `Write imagePromptEn strictly in vivid English styled as: ${VISUAL_STYLE_EN[visualStyle]}. ` +
+              `Include concise French "action", "musicMood", and "soundEffects". ` +
+              `For cameraMotion pick strictly one of: "Zoom lent avant", "Zoom arrière", "Panoramique gauche → droite", "Panoramique droite → gauche".`,
+            responseMimeType: 'application/json',
+            responseJsonSchema: {
               type: 'object',
               properties: {
                 scenes: {
@@ -981,20 +1055,26 @@ async function startServer() {
                       number: { type: 'integer' },
                       charactersPresent: { type: 'array', items: { type: 'string' } },
                       locationName: { type: 'string' },
+                      action: { type: 'string' },
                       emotion: { type: 'string' },
                       lighting: { type: 'string' },
                       framing: { type: 'string' },
                       cameraMotion: { type: 'string' },
+                      musicMood: { type: 'string' },
+                      soundEffects: { type: 'string' },
                       imagePromptEn: { type: 'string' },
                     },
                     required: [
                       'number',
                       'charactersPresent',
                       'locationName',
+                      'action',
                       'emotion',
                       'lighting',
                       'framing',
                       'cameraMotion',
+                      'musicMood',
+                      'soundEffects',
                       'imagePromptEn',
                     ],
                   },
@@ -1011,13 +1091,16 @@ async function startServer() {
           number: number;
           charactersPresent: string[];
           locationName: string;
+          action?: string;
           emotion: string;
           lighting: string;
           framing: string;
           cameraMotion: string;
+          musicMood?: string;
+          soundEffects?: string;
           imagePromptEn: string;
         }>;
-      }>(interaction.output_text, { scenes: [] });
+      }>(response.text, { scenes: [] });
 
       const metaByNum = new Map<number, NonNullable<typeof parsed.scenes>[number]>();
       if (Array.isArray(parsed.scenes)) {
@@ -1056,19 +1139,28 @@ async function startServer() {
             ? meta.cameraMotion
             : ALLOWED_MOTIONS[(chunk.number - 1 + idx) % ALLOWED_MOTIONS.length];
 
+        const startSec = parseTimecodeSeconds(chunk.timecodeStart);
+        const endSec = parseTimecodeSeconds(chunk.timecodeEnd);
+        const clipDurationSec =
+          endSec > startSec ? Math.max(8, Math.min(25, Math.round(endSec - startSec))) : 12;
+
         return {
           number: chunk.number,
           timecodeStart: chunk.timecodeStart,
           timecodeEnd: chunk.timecodeEnd,
+          clipDurationSec,
           scriptExcerpt: chunk.scriptExcerpt,
           charactersPresent: charNames,
           locationName: locName,
+          action: meta?.action?.trim() || '',
           emotion: meta?.emotion || 'Tension dramatique',
           lighting: meta?.lighting || 'Éclairage contrasté cinématographique',
           framing:
             meta?.framing ||
             (aspectRatio === '9:16' ? 'Plan vertical serré' : 'Plan large cinématographique'),
           cameraMotion: motion,
+          musicMood: meta?.musicMood?.trim() || 'Nappe dramatique discrète',
+          soundEffects: meta?.soundEffects?.trim() || 'Ambiance naturelle légère',
           imagePromptEn: consistentPrompt,
         };
       });
@@ -1081,11 +1173,10 @@ async function startServer() {
     }
   });
 
-  // 4b. Découpage complet (par lots internes de 15 scènes) pour compatibilité directe
+  // 4b. Découpage complet (par lots internes de 6 scènes) pour compatibilité directe
   app.post('/api/studio/scenes', async (req: Request, res: Response) => {
     if (!ensureApiKey(req, res)) return;
     const ai = getAiClient(req);
-    const audioAi = getAudioAiClient(req);
     try {
       const duration = parseDuration(req.body?.duration);
       const visualStyle = parseVisualStyle(req.body?.visualStyle);
@@ -1202,26 +1293,24 @@ async function startServer() {
           .map((c) => `Scene ${c.number}: "${c.excerpt.slice(0, 420)}"`)
           .join('\n');
 
-        const interaction = await withTextFallback((model) =>
-          ai.interactions.create({
+        const response = await withTextFallback((model) =>
+          ai.models.generateContent({
             model,
-            system_instruction:
-              `You are a cinematic storyboard director preparing image prompts in ENGLISH for CapCut editing. ` +
-              `For every numbered scene below, return a JSON object with an array "scenes". ` +
-              `Use ONLY exact character names from the Character Bible and exact location names from the Location Bible when they appear. ` +
-              `Write imagePromptEn STRICTLY in vivid, detailed English describing action, facial expression, emotion, camera framing, lighting, props, and atmosphere, styled as: ${VISUAL_STYLE_EN[visualStyle]}. ` +
-              `Do NOT include text overlays or subtitles in prompts. ` +
-              `For cameraMotion, pick strictly one of: "Zoom lent avant", "Zoom arrière", "Panoramique gauche → droite", "Panoramique droite → gauche".`,
-            input:
+            contents:
               `CHARACTER BIBLE (fixed visual anchors):\n${charListText}\n\n` +
               `LOCATION BIBLE (fixed visual anchors):\n${locListText}\n\n` +
               `ASPECT RATIO: ${aspectRatio}\n\n` +
               `SCENES TO VISUALIZE:\n${batchInput}`,
-            store: false,
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: {
+            config: {
+              systemInstruction:
+                `You are a cinematic storyboard director preparing image/video prompts in ENGLISH and concise French editing hints. ` +
+                `For every numbered scene below, return a JSON object with an array "scenes". ` +
+                `Use ONLY exact character names from the Character Bible and exact location names from the Location Bible. ` +
+                `Write imagePromptEn STRICTLY in vivid English styled as: ${VISUAL_STYLE_EN[visualStyle]}. ` +
+                `Include concise French "action", "musicMood", and "soundEffects". ` +
+                `For cameraMotion, pick strictly one of: "Zoom lent avant", "Zoom arrière", "Panoramique gauche → droite", "Panoramique droite → gauche".`,
+              responseMimeType: 'application/json',
+              responseJsonSchema: {
                 type: 'object',
                 properties: {
                   scenes: {
@@ -1232,20 +1321,26 @@ async function startServer() {
                         number: { type: 'integer' },
                         charactersPresent: { type: 'array', items: { type: 'string' } },
                         locationName: { type: 'string' },
+                        action: { type: 'string' },
                         emotion: { type: 'string' },
                         lighting: { type: 'string' },
                         framing: { type: 'string' },
                         cameraMotion: { type: 'string' },
+                        musicMood: { type: 'string' },
+                        soundEffects: { type: 'string' },
                         imagePromptEn: { type: 'string' },
                       },
                       required: [
                         'number',
                         'charactersPresent',
                         'locationName',
+                        'action',
                         'emotion',
                         'lighting',
                         'framing',
                         'cameraMotion',
+                        'musicMood',
+                        'soundEffects',
                         'imagePromptEn',
                       ],
                     },
@@ -1257,10 +1352,15 @@ async function startServer() {
           })
         );
 
-        const parsed = safeJsonParse<{ scenes?: Array<(typeof metaByNum extends Map<number, infer V> ? V : never)> }>(
-          interaction.output_text,
-          { scenes: [] }
-        );
+        const parsed = safeJsonParse<{
+          scenes?: Array<
+            (typeof metaByNum extends Map<number, infer V> ? V : never) & {
+              action?: string;
+              musicMood?: string;
+              soundEffects?: string;
+            }
+          >;
+        }>(response.text, { scenes: [] });
         for (const item of Array.isArray(parsed.scenes) ? parsed.scenes : []) {
           if (item && typeof item.number === 'number') {
             metaByNum.set(item.number, item);
@@ -1269,7 +1369,20 @@ async function startServer() {
       }
 
       const scenes = chunks.map((chunk, idx) => {
-        const meta = metaByNum.get(chunk.number);
+        const meta = metaByNum.get(chunk.number) as
+          | {
+              charactersPresent?: string[];
+              locationName?: string;
+              action?: string;
+              emotion?: string;
+              lighting?: string;
+              framing?: string;
+              cameraMotion?: string;
+              musicMood?: string;
+              soundEffects?: string;
+              imagePromptEn?: string;
+            }
+          | undefined;
         const charNames = Array.isArray(meta?.charactersPresent)
           ? meta.charactersPresent.filter((n): n is string => typeof n === 'string')
           : [];
@@ -1300,15 +1413,19 @@ async function startServer() {
           number: chunk.number,
           timecodeStart: formatTimecode(chunk.startSec),
           timecodeEnd: formatTimecode(chunk.endSec),
+          clipDurationSec: Math.max(8, Math.min(25, Math.round(chunk.endSec - chunk.startSec))),
           scriptExcerpt: chunk.excerpt,
           charactersPresent: charNames,
           locationName: locName,
+          action: meta?.action?.trim() || '',
           emotion: meta?.emotion || 'Tension dramatique',
           lighting: meta?.lighting || 'Éclairage contrasté cinématographique',
           framing:
             meta?.framing ||
             (aspectRatio === '9:16' ? 'Plan vertical serré' : 'Plan large cinématographique'),
           cameraMotion: motion,
+          musicMood: meta?.musicMood?.trim() || 'Nappe dramatique discrète',
+          soundEffects: meta?.soundEffects?.trim() || 'Ambiance naturelle légère',
           imagePromptEn: consistentPrompt,
         };
       });
@@ -1328,7 +1445,6 @@ async function startServer() {
   app.post('/api/studio/generate-image', async (req: Request, res: Response) => {
     if (!ensureApiKey(req, res)) return;
     const ai = getAiClient(req);
-    const audioAi = getAudioAiClient(req);
     try {
       const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
       const aspectRatio = parseAspectRatio(req.body?.aspectRatio);
@@ -1337,17 +1453,18 @@ async function startServer() {
         return;
       }
 
-      const interaction = await ai.interactions.create({
+      const response = await ai.models.generateContent({
         model: IMAGE_MODEL,
-        input: prompt,
-        response_format: {
-          type: 'image',
-          aspect_ratio: aspectRatio,
+        contents: prompt,
+        config: {
+          responseModalities: ['IMAGE'],
+          imageConfig: {
+            aspectRatio,
+          },
         },
-        store: false,
       });
 
-      const img = interaction.output_image;
+      const img = readInlineDataPart(response);
       if (!img?.data) {
         res.status(502).json({
           error:
@@ -1355,7 +1472,7 @@ async function startServer() {
         });
         return;
       }
-      const mimeType = img.mime_type || 'image/png';
+      const mimeType = img.mimeType || 'image/png';
       res.json({
         imageUrl: `data:${mimeType};base64,${img.data}`,
       });
@@ -1370,7 +1487,6 @@ async function startServer() {
   app.post('/api/studio/voiceover', async (req: Request, res: Response) => {
     if (!ensureApiKey(req, res)) return;
     const ai = getAiClient(req);
-    const audioAi = getAudioAiClient(req);
     try {
       const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
       const lang = resolveServerLanguageLabel(req.body as Record<string, unknown>);
@@ -1384,33 +1500,25 @@ async function startServer() {
         return;
       }
 
-      const interaction = await audioAi.interactions.create({
+      const response = await ai.models.generateContent({
         model: TTS_MODEL,
-        input: [
-          {
-            type: 'text',
-            text,
-            annotations: [
-              {
-                type: 'speech_metadata',
-                style: `Dramatic documentary narrator speaking naturally in ${lang.targetName}, calm, clear, engaging storytelling cadence`,
+        contents:
+          `Read aloud strictly as a calm, dramatic documentary narrator speaking naturally in ${lang.targetName}:\n\n` +
+          text,
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            languageCode: lang.bcp47,
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: voice,
               },
-            ],
-          },
-        ],
-        response_format: { type: 'audio' },
-        generation_config: {
-          speech_config: [
-            {
-              language: lang.bcp47,
-              voice,
             },
-          ],
+          },
         },
-        store: false,
       });
 
-      const audio = interaction.output_audio;
+      const audio = readInlineDataPart(response);
       if (!audio?.data) {
         res.status(502).json({
           error: 'La synthèse vocale n’a retourné aucun audio. Veuillez réessayer.',
@@ -1419,8 +1527,8 @@ async function startServer() {
       }
 
       res.json({
-        audioUrl: `data:${audio.mime_type || 'audio/wav'};base64,${audio.data}`,
-        mimeType: audio.mime_type || 'audio/wav',
+        audioUrl: `data:${audio.mimeType || 'audio/wav'};base64,${audio.data}`,
+        mimeType: audio.mimeType || 'audio/wav',
       });
     } catch (err) {
       const mapped = mapGeminiError(err);
@@ -1433,7 +1541,6 @@ async function startServer() {
   app.post('/api/studio/translate-project', async (req: Request, res: Response) => {
     if (!ensureApiKey(req, res)) return;
     const ai = getAiClient(req);
-    const audioAi = getAudioAiClient(req);
     try {
       const lang = resolveServerLanguageLabel(req.body as Record<string, unknown>);
       const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
@@ -1451,24 +1558,21 @@ async function startServer() {
         return;
       }
 
-      // Traduction des métadonnées (titre, logline, hook, titres des parties)
       const metaRes = await withTextFallback((model) =>
-        ai.interactions.create({
+        ai.models.generateContent({
           model,
-          system_instruction:
-            `You are a senior literary translator specializing in spoken voice-over scripts. ` +
-            `Translate faithfully and naturally into ${lang.targetName} with authentic oral storytelling idioms. Return valid JSON only.`,
-          input: JSON.stringify({
+          contents: JSON.stringify({
             title,
             logline,
             hook,
             chapterMeta: chapters.map((c) => ({ index: c.index, title: c.title, summary: c.summary })),
           }),
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
+          config: {
+            systemInstruction:
+              `You are a senior literary translator specializing in spoken voice-over scripts. ` +
+              `Translate faithfully and naturally into ${lang.targetName} with authentic oral storytelling idioms. Return valid JSON only.`,
+            responseMimeType: 'application/json',
+            responseJsonSchema: {
               type: 'object',
               properties: {
                 title: { type: 'string' },
@@ -1498,24 +1602,24 @@ async function startServer() {
         logline?: string;
         hook?: string;
         chapterMeta?: Array<{ index: number; title: string; summary: string }>;
-      }>(metaRes.output_text, {});
+      }>(metaRes.text, {});
 
-      // Traduction des 4 parties en parallèle pour rapidité et intégrité du volume
       const translatedChapters = await Promise.all(
         chapters.map(async (ch) => {
           const chRes = await withTextFallback((model) =>
-            ai.interactions.create({
+            ai.models.generateContent({
               model,
-              system_instruction:
-                `Translate this continuous voice-over narration script faithfully and naturally into ${lang.targetName}. ` +
-                `Keep the EXACT emotional tone, narrative length, and paragraph structure. ` +
-                `NO headings, NO "Chapter"/"Part" labels, NO markdown, NO stage directions, NO brackets.`,
-              input: ch.text,
-              store: false,
+              contents: ch.text,
+              config: {
+                systemInstruction:
+                  `Translate this continuous voice-over narration script faithfully and naturally into ${lang.targetName}. ` +
+                  `Keep the EXACT emotional tone, narrative length, and paragraph structure. ` +
+                  `NO headings, NO "Chapter"/"Part" labels, NO markdown, NO stage directions, NO brackets.`,
+              },
             })
           );
           const metaItem = translatedMeta.chapterMeta?.find((m) => m.index === ch.index);
-          const cleanText = cleanNarrationText(chRes.output_text || ch.text);
+          const cleanText = cleanNarrationText(chRes.text || ch.text);
           return {
             index: ch.index,
             title: metaItem?.title || ch.title,
@@ -1526,21 +1630,18 @@ async function startServer() {
         })
       );
 
-      // Traduction des extraits de scènes pour synchroniser immédiatement les sous-titres .srt (prompts visuels inchangés)
       let translatedExcerpts = sceneExcerpts;
       if (sceneExcerpts.length > 0) {
         const scenesRes = await withTextFallback((model) =>
-          ai.interactions.create({
+          ai.models.generateContent({
             model,
-            system_instruction:
-              `Translate each numbered narration excerpt into natural spoken ${lang.targetName} for video subtitles (.srt). ` +
-              `Preserve exact scene numbers and return JSON only.`,
-            input: JSON.stringify({ excerpts: sceneExcerpts }),
-            store: false,
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: {
+            contents: JSON.stringify({ excerpts: sceneExcerpts }),
+            config: {
+              systemInstruction:
+                `Translate each numbered narration excerpt into natural spoken ${lang.targetName} for video subtitles (.srt). ` +
+                `Preserve exact scene numbers and return JSON only.`,
+              responseMimeType: 'application/json',
+              responseJsonSchema: {
                 type: 'object',
                 properties: {
                   excerpts: {
@@ -1562,7 +1663,7 @@ async function startServer() {
         );
         const parsedScenes = safeJsonParse<{
           excerpts?: Array<{ number: number; scriptExcerpt: string }>;
-        }>(scenesRes.output_text, {});
+        }>(scenesRes.text, {});
         if (Array.isArray(parsedScenes.excerpts) && parsedScenes.excerpts.length > 0) {
           translatedExcerpts = parsedScenes.excerpts;
         }
@@ -1616,24 +1717,27 @@ async function startServer() {
         `Transcript / summary / description:\n"""${transcriptOrSummary.slice(0, 9000)}"""`;
 
       const imgMatch = thumbnailDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-      const inputPayload = imgMatch
+      const contents: ContentListUnion = imgMatch
         ? [
-            { type: 'text' as const, text: `${textPrompt}\n\nAlso note the visual framing/contrast takeaway of the attached thumbnail.` },
-            { type: 'image' as const, data: imgMatch[2], mime_type: imgMatch[1] },
+            {
+              role: 'user',
+              parts: [
+                { text: `${textPrompt}\n\nAlso note the visual framing/contrast takeaway of the attached thumbnail.` },
+                { inlineData: { mimeType: imgMatch[1], data: imgMatch[2] } },
+              ],
+            },
           ]
         : textPrompt;
 
-      const interaction = await withTextFallback((model) =>
-        ai.interactions.create({
+      const response = await withTextFallback((model) =>
+        ai.models.generateContent({
           model,
-          system_instruction:
-            `You are a senior viral storytelling strategist. Extract narrative mechanics only (hook 0-15s, tension escalation, turning point, scene pacing, emotional angle, optional thumbnail takeaway) and invent a 100% original story in ${languageName}.`,
-          input: inputPayload,
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
+          contents,
+          config: {
+            systemInstruction:
+              `You are a senior viral storytelling strategist. Extract narrative mechanics only (hook 0-15s, tension escalation, turning point, scene pacing, emotional angle, optional thumbnail takeaway) and invent a 100% original story in ${languageName}.`,
+            responseMimeType: 'application/json',
+            responseJsonSchema: {
               type: 'object',
               properties: {
                 hookMechanism: { type: 'string' },
@@ -1659,7 +1763,7 @@ async function startServer() {
         })
       );
 
-      const parsed = safeJsonParse<Record<string, unknown>>(interaction.output_text, {});
+      const parsed = safeJsonParse<Record<string, unknown>>(response.text, {});
       res.json({
         hookMechanism: String(parsed.hookMechanism || ''),
         tensionEscalation: String(parsed.tensionEscalation || ''),
@@ -1707,22 +1811,20 @@ async function startServer() {
         .map((l) => `- ${String(l.name || '')}: ${String(l.promptAnchorEn || '')}`)
         .join('\n');
 
-      const interaction = await withTextFallback((model) =>
-        ai.interactions.create({
+      const response = await withTextFallback((model) =>
+        ai.models.generateContent({
           model,
-          system_instruction:
-            `You are a high-CTR thumbnail director. Generate exactly 3 ultra-contrasted thumbnail concepts reusing the locked character visual anchors. ` +
-            `Emotional close-up, visible trigger clue, dramatic lighting, negative space for text. ` +
-            `"overlayText" in ${languageName}: 2 to 4 words MAX. "angleLabel" in ${languageName}. ` +
-            `"promptEn" strictly in ENGLISH ending with "no text, no letters, no watermark".`,
-          input:
+          contents:
             `Title: ${title}\nLogline: ${logline}\nHook: ${hook}\nFormat: ${format}\nStyle: ${VISUAL_STYLE_EN[visualStyle]}\n\n` +
             `CHARACTERS:\n${charAnchors}\n\nLOCATIONS:\n${locAnchors}`,
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
+          config: {
+            systemInstruction:
+              `You are a high-CTR thumbnail director. Generate exactly 3 ultra-contrasted thumbnail concepts reusing the locked character visual anchors. ` +
+              `Emotional close-up, visible trigger clue, dramatic lighting, negative space for text. ` +
+              `"overlayText" in ${languageName}: 2 to 4 words MAX. "angleLabel" in ${languageName}. ` +
+              `"promptEn" strictly in ENGLISH ending with "no text, no letters, no watermark".`,
+            responseMimeType: 'application/json',
+            responseJsonSchema: {
               type: 'object',
               properties: {
                 concepts: {
@@ -1746,7 +1848,7 @@ async function startServer() {
 
       const parsed = safeJsonParse<{
         concepts?: Array<{ angleLabel?: string; overlayText?: string; promptEn?: string }>;
-      }>(interaction.output_text, { concepts: [] });
+      }>(response.text, { concepts: [] });
 
       const concepts = (Array.isArray(parsed.concepts) ? parsed.concepts : [])
         .slice(0, 3)
@@ -1795,20 +1897,18 @@ async function startServer() {
           : 'French';
       const durationMinutes = Number(req.body?.durationMinutes) || 10;
 
-      const interaction = await withTextFallback((model) =>
-        ai.interactions.create({
+      const response = await withTextFallback((model) =>
+        ai.models.generateContent({
           model,
-          system_instruction:
-            `You are a YouTube & social storytelling growth strategist. Write EXCLUSIVELY in ${languageName}. ` +
-            `Return 5 honest click-worthy titles, a structured descriptionIntro (no timestamps), and exactly 12 mixed hashtags starting with #.`,
-          input:
+          contents:
             `Title: ${title}\nDuration: ${durationMinutes} min\nLogline: ${logline}\nHook: ${hook}\n\n` +
             `Script digest:\n"""${scriptDigest.slice(0, 4500)}"""`,
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
+          config: {
+            systemInstruction:
+              `You are a YouTube & social storytelling growth strategist. Write EXCLUSIVELY in ${languageName}. ` +
+              `Return 5 honest click-worthy titles, a structured descriptionIntro (no timestamps), and exactly 12 mixed hashtags starting with #.`,
+            responseMimeType: 'application/json',
+            responseJsonSchema: {
               type: 'object',
               properties: {
                 titles: { type: 'array', items: { type: 'string' } },
@@ -1825,7 +1925,7 @@ async function startServer() {
         titles?: string[];
         descriptionIntro?: string;
         hashtags?: string[];
-      }>(interaction.output_text, {});
+      }>(response.text, {});
 
       const titles = (Array.isArray(parsed.titles) ? parsed.titles : [])
         .map((s) => String(s || '').trim())
@@ -1888,29 +1988,29 @@ async function startServer() {
         `Recent videos:\n"""${recentVideosText.slice(0, 7000)}"""`;
 
       const imgMatch = screenshotDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-      const inputPayload = imgMatch
+      const contents: ContentListUnion = imgMatch
         ? [
             {
-              type: 'text' as const,
-              text: `${textPrompt}\n\nAlso analyze the attached screenshot of the channel grid.`,
+              role: 'user',
+              parts: [
+                { text: `${textPrompt}\n\nAlso analyze the attached screenshot of the channel grid.` },
+                { inlineData: { mimeType: imgMatch[1], data: imgMatch[2] } },
+              ],
             },
-            { type: 'image' as const, data: imgMatch[2], mime_type: imgMatch[1] },
           ]
         : textPrompt;
 
-      const interaction = await withTextFallback((model) =>
-        ai.interactions.create({
+      const response = await withTextFallback((model) =>
+        ai.models.generateContent({
           model,
-          system_instruction:
-            `You are a senior YouTube, TikTok, Instagram Reels & Facebook growth strategist. ` +
-            `Deliver a crisp, actionable channel audit exclusively in ${languageName} with recurringThemes (3-5), ` +
-            `winningFormatAndDuration, titleAndThumbnailStyle, recommendedCadence, takeawaySummary, and EXACTLY 5 originalIdeas (title, pitch, suggestedDurationMin 1-60).`,
-          input: inputPayload,
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
+          contents,
+          config: {
+            systemInstruction:
+              `You are a senior YouTube, TikTok, Instagram Reels & Facebook growth strategist. ` +
+              `Deliver a crisp, actionable channel audit exclusively in ${languageName} with recurringThemes (3-5), ` +
+              `winningFormatAndDuration, titleAndThumbnailStyle, recommendedCadence, takeawaySummary, and EXACTLY 5 originalIdeas (title, pitch, suggestedDurationMin 1-60).`,
+            responseMimeType: 'application/json',
+            responseJsonSchema: {
               type: 'object',
               properties: {
                 recurringThemes: { type: 'array', items: { type: 'string' } },
@@ -1951,7 +2051,7 @@ async function startServer() {
         recommendedCadence?: string;
         takeawaySummary?: string;
         originalIdeas?: Array<{ title?: string; pitch?: string; suggestedDurationMin?: number }>;
-      }>(interaction.output_text, {});
+      }>(response.text, {});
 
       const originalIdeas = (Array.isArray(parsed.originalIdeas) ? parsed.originalIdeas : [])
         .slice(0, 5)
@@ -1979,6 +2079,637 @@ async function startServer() {
     } catch (err) {
       const mapped = mapGeminiError(err);
       console.error('[Studio] /api/studio/audit-channel error:', mapped.message);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  const BROWSER_UA =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+  const ALLOWED_TIKTOK_HOSTS = new Set([
+    'tiktok.com',
+    'www.tiktok.com',
+    'm.tiktok.com',
+    'vm.tiktok.com',
+    'vt.tiktok.com',
+  ]);
+
+  const ALLOWED_THUMB_HOST_SUFFIXES = [
+    'tiktokcdn.com',
+    'tiktokcdn-us.com',
+    'tiktokcdn-eu.com',
+    'tiktok.com',
+    'tiktokv.com',
+    'ibyteimg.com',
+    'byteimg.com',
+    'muscdn.com',
+  ];
+
+  function isAllowedTikTokHost(hostname: string): boolean {
+    const h = hostname.toLowerCase();
+    return ALLOWED_TIKTOK_HOSTS.has(h) || h.endsWith('.tiktok.com');
+  }
+
+  function isAllowedThumbUrl(rawUrl: string): boolean {
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== 'https:') return false;
+      const h = u.hostname.toLowerCase();
+      return ALLOWED_THUMB_HOST_SUFFIXES.some((sfx) => h === sfx || h.endsWith(`.${sfx}`));
+    } catch {
+      return false;
+    }
+  }
+
+  async function resolveAndFetchTikTokMetadata(rawUrl: string): Promise<{
+    ok: boolean;
+    status: number;
+    httpStatus?: number;
+    reason?: string;
+    canonicalUrl?: string;
+    metadata: {
+      url: string;
+      canonicalUrl: string;
+      title: string;
+      authorName: string;
+      authorUrl?: string;
+      thumbnailUrl?: string;
+      hashtags: string[];
+    } | null;
+  }> {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+      return { ok: false, status: 400, reason: 'Lien TikTok vide.', metadata: null };
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    } catch {
+      return { ok: false, status: 400, reason: 'Format de lien invalide.', metadata: null };
+    }
+
+    const hostname = parsedUrl.hostname.toLowerCase();
+    if (
+      (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') ||
+      !ALLOWED_TIKTOK_HOSTS.has(hostname)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        reason: 'Utilisez un lien TikTok valide (tiktok.com, vt.tiktok.com ou vm.tiktok.com).',
+        metadata: null,
+      };
+    }
+
+    let canonicalUrl = `https://${hostname}${parsedUrl.pathname}${parsedUrl.search}`;
+    const isShortOrNonCanonical =
+      hostname === 'vt.tiktok.com' ||
+      hostname === 'vm.tiktok.com' ||
+      !/\/video\/\d+/i.test(parsedUrl.pathname);
+
+    // Résolution des redirections HTTP pour les liens courts vt.tiktok.com / vm.tiktok.com
+    if (isShortOrNonCanonical) {
+      const resolveController = new AbortController();
+      const resolveTimer = setTimeout(() => resolveController.abort(), 8000);
+      try {
+        const redirectResp = await fetch(canonicalUrl, {
+          method: 'GET',
+          redirect: 'follow',
+          signal: resolveController.signal,
+          headers: {
+            'User-Agent': BROWSER_UA,
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'fr-FR,fr;q=0.9,en;q=0.8',
+          },
+        });
+        const finalRaw = redirectResp.url || '';
+        // Libérer le corps de réponse sans télécharger inutilement toute la page
+        try {
+          await redirectResp.body?.cancel();
+        } catch {
+          // ignore
+        }
+        if (finalRaw) {
+          try {
+            const finalParsed = new URL(finalRaw);
+            if (isAllowedTikTokHost(finalParsed.hostname)) {
+              const videoMatch = finalParsed.pathname.match(/^\/@[^/]+\/video\/\d+/);
+              canonicalUrl = videoMatch
+                ? `https://www.tiktok.com${videoMatch[0]}`
+                : `https://${finalParsed.hostname}${finalParsed.pathname}`;
+            }
+          } catch {
+            // keep previous canonicalUrl
+          }
+        }
+      } catch {
+        // Ne pas bloquer : on tente quand même oEmbed avec l'URL d'origine
+      } finally {
+        clearTimeout(resolveTimer);
+      }
+    }
+
+    // Appel oEmbed côté serveur sur l'URL canonique (puis sans query string si nécessaire)
+    const oembedCandidates = Array.from(
+      new Set([
+        canonicalUrl,
+        (() => {
+          try {
+            const u = new URL(canonicalUrl);
+            return `https://${u.hostname}${u.pathname}`;
+          } catch {
+            return canonicalUrl;
+          }
+        })(),
+        `https://${hostname}${parsedUrl.pathname}`,
+      ])
+    );
+
+    let lastStatus = 0;
+    let lastRawError = '';
+    for (const candidateUrl of oembedCandidates) {
+      const oembedEndpoint = `https://www.tiktok.com/oembed?url=${encodeURIComponent(candidateUrl)}`;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      try {
+        const resp = await fetch(oembedEndpoint, {
+          method: 'GET',
+          redirect: 'follow',
+          signal: controller.signal,
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': BROWSER_UA,
+            Referer: 'https://www.tiktok.com/',
+          },
+        });
+        lastStatus = resp.status;
+        if (!resp.ok) {
+          try {
+            const errText = (await resp.text()).trim().slice(0, 180);
+            if (errText) lastRawError = errText;
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+
+        const data = (await resp.json()) as {
+          title?: unknown;
+          author_name?: unknown;
+          author_url?: unknown;
+          thumbnail_url?: unknown;
+        };
+        const title = typeof data?.title === 'string' ? data.title.trim() : '';
+        const authorName = typeof data?.author_name === 'string' ? data.author_name.trim() : '';
+        const authorUrl = typeof data?.author_url === 'string' ? data.author_url.trim() : undefined;
+        const thumbnailUrl =
+          typeof data?.thumbnail_url === 'string' && isAllowedThumbUrl(data.thumbnail_url.trim())
+            ? data.thumbnail_url.trim()
+            : undefined;
+        const hashtagMatches = title.match(/#[\p{L}\p{N}_]+/gu) || [];
+        const hashtags = Array.from(new Set(hashtagMatches)).slice(0, 12);
+
+        if (title || authorName || thumbnailUrl) {
+          return {
+            ok: true,
+            status: 200,
+            canonicalUrl: candidateUrl,
+            metadata: {
+              url: candidateUrl,
+              canonicalUrl: candidateUrl,
+              title,
+              authorName,
+              authorUrl,
+              thumbnailUrl,
+              hashtags,
+            },
+          };
+        }
+      } catch (err) {
+        lastRawError = err instanceof Error ? err.message : String(err);
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    const detailReason = lastStatus
+      ? `HTTP ${lastStatus}${lastRawError ? ` — ${lastRawError}` : ' — Aucune métadonnée publique renvoyée par TikTok oEmbed'}`
+      : lastRawError
+        ? `Erreur réseau — ${lastRawError}`
+        : 'Aucune réponse de TikTok oEmbed (anti-bot / réseau).';
+
+    return {
+      ok: false,
+      status: 200,
+      httpStatus: lastStatus || undefined,
+      canonicalUrl,
+      reason: detailReason,
+      metadata: null,
+    };
+  }
+
+  async function fetchThumbnailAsInlineData(
+    thumbnailUrl: string
+  ): Promise<{ mimeType: string; data: string } | null> {
+    if (!thumbnailUrl || !isAllowedThumbUrl(thumbnailUrl)) return null;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    try {
+      const resp = await fetch(thumbnailUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Referer: 'https://www.tiktok.com/',
+          Accept: 'image/avif,image/webp,image/jpeg,image/png,*/*',
+        },
+      });
+      if (!resp.ok) return null;
+      const contentType = (resp.headers.get('content-type') || 'image/jpeg')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (!contentType.startsWith('image/')) return null;
+      const arrayBuf = await resp.arrayBuffer();
+      if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > 5 * 1024 * 1024) return null;
+      return {
+        mimeType: contentType === 'image/jpg' ? 'image/jpeg' : contentType,
+        data: Buffer.from(arrayBuf).toString('base64'),
+      };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  // 11a. Résolution dédiée des liens courts TikTok (vt.tiktok.com / vm.tiktok.com) + oEmbed
+  app.get('/api/tiktok/resolve', async (req: Request, res: Response) => {
+    const rawUrl = typeof req.query?.url === 'string' ? req.query.url : '';
+    const result = await resolveAndFetchTikTokMetadata(rawUrl);
+    if (!result.ok) {
+      res.status(result.status).json({
+        ok: false,
+        httpStatus: result.httpStatus,
+        canonicalUrl: result.canonicalUrl,
+        reason: result.reason,
+        metadata: null,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      canonicalUrl: result.canonicalUrl,
+      title: result.metadata?.title || '',
+      authorName: result.metadata?.authorName || '',
+      authorUrl: result.metadata?.authorUrl,
+      thumbnailUrl: result.metadata?.thumbnailUrl,
+      hashtags: result.metadata?.hashtags || [],
+      metadata: result.metadata,
+    });
+  });
+
+  // 11b. Alias POST conservé pour compatibilité
+  app.post('/api/studio/tiktok-metadata', async (req: Request, res: Response) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
+    const result = await resolveAndFetchTikTokMetadata(rawUrl);
+    res.status(result.status).json({
+      ok: result.ok,
+      canonicalUrl: result.canonicalUrl,
+      reason: result.reason,
+      metadata: result.metadata,
+    });
+  });
+
+  // 12. Analyse virale avancée TikTok (flux 3 niveaux + multimodal vidéo/image + 3 idées & 3 accroches)
+  app.post('/api/studio/analyze-tiktok', async (req: Request, res: Response) => {
+    if (!ensureApiKey(req, res)) return;
+    const ai = getAiClient(req);
+    try {
+      const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      const metadata =
+        req.body?.metadata && typeof req.body.metadata === 'object'
+          ? (req.body.metadata as {
+              canonicalUrl?: string;
+              title?: string;
+              authorName?: string;
+              thumbnailUrl?: string;
+              hashtags?: string[];
+            })
+          : null;
+      const transcriptOrSummary =
+        typeof req.body?.transcriptOrSummary === 'string'
+          ? req.body.transcriptOrSummary.trim()
+          : '';
+      const mediaDataUrl =
+        typeof req.body?.mediaDataUrl === 'string' ? req.body.mediaDataUrl.trim() : '';
+      const languageName =
+        typeof req.body?.languageName === 'string' && req.body.languageName.trim()
+          ? req.body.languageName.trim()
+          : 'French';
+
+      const mediaMatch = mediaDataUrl.match(
+        /^data:((?:image\/(?:jpeg|jpg|png|webp|gif))|(?:video\/(?:mp4|quicktime|webm|x-m4v)));base64,([A-Za-z0-9+/=\s]+)$/i
+      );
+
+      if (mediaDataUrl && !mediaMatch) {
+        res.status(400).json({
+          error: 'Format de fichier non pris en charge. Utilisez MP4, MOV, WebM ou une image JPG/PNG/WebP.',
+        });
+        return;
+      }
+
+      if (mediaMatch && mediaMatch[2].length > 17_500_000) {
+        res.status(413).json({
+          error: 'Fichier trop volumineux pour l’analyse directe (max ~12 Mo). Importez une capture d’écran ou collez un résumé.',
+        });
+        return;
+      }
+
+      let resolvedCanonicalUrl = metadata?.canonicalUrl || url;
+      let metaTitle = typeof metadata?.title === 'string' ? metadata.title.trim() : '';
+      let metaAuthor = typeof metadata?.authorName === 'string' ? metadata.authorName.trim() : '';
+      let metaThumbUrl =
+        typeof metadata?.thumbnailUrl === 'string' ? metadata.thumbnailUrl.trim() : '';
+      let metaTags = Array.isArray(metadata?.hashtags)
+        ? metadata.hashtags.map((h) => String(h || '').trim()).filter(Boolean).slice(0, 12)
+        : [];
+
+      // Si la section 2 (vidéo/capture) ou la section 3 (transcription/résumé) est remplie,
+      // on ignore l'échec du lien TikTok et on passe directement à l'analyse Gemini.
+      const hasDirectContent = Boolean(mediaMatch) || transcriptOrSummary.length >= 8;
+      if (url && !metaTitle && !metaThumbUrl && !hasDirectContent) {
+        const resolved = await resolveAndFetchTikTokMetadata(url);
+        if (resolved.ok && resolved.metadata) {
+          resolvedCanonicalUrl = resolved.metadata.canonicalUrl || resolvedCanonicalUrl;
+          metaTitle = resolved.metadata.title || metaTitle;
+          metaAuthor = resolved.metadata.authorName || metaAuthor;
+          metaThumbUrl = resolved.metadata.thumbnailUrl || metaThumbUrl;
+          metaTags = resolved.metadata.hashtags.length > 0 ? resolved.metadata.hashtags : metaTags;
+        }
+      }
+
+      // Si aucun fichier vidéo/image n'est importé mais que oEmbed fournit thumbnail_url, on télécharge la miniature en base64
+      let autoThumbInline: { mimeType: string; data: string } | null = null;
+      if (!mediaMatch && metaThumbUrl) {
+        autoThumbInline = await fetchThumbnailAsInlineData(metaThumbUrl);
+      }
+
+      if (
+        !mediaMatch &&
+        !autoThumbInline &&
+        transcriptOrSummary.length < 8 &&
+        metaTitle.length < 4 &&
+        !url
+      ) {
+        res.status(400).json({
+          error: 'Fournissez un lien TikTok avec métadonnées, une vidéo/capture d’écran, ou une transcription/résumé.',
+        });
+        return;
+      }
+
+      const textPrompt =
+        `Perform a sharp, actionable viral structure teardown of this TikTok video.\n` +
+        `STRICT ORIGINALITY RULE: NEVER copy dialogue, character names, brands, or literal storylines from the source. ` +
+        `Extract abstract viral retention mechanics ONLY, then generate:\n` +
+        `1) 3 ranked 0-3 second hook variants (with retentionScore from 60 to 99, sorted highest first) for a 100% ORIGINAL video in the same niche.\n` +
+        `2) 3 completely ORIGINAL viral video ideas in the same niche mirroring cadence, duration, tension curve, and ending trigger.\n` +
+        `Respond EXCLUSIVELY in ${languageName}.\n\n` +
+        (resolvedCanonicalUrl ? `TikTok URL: ${resolvedCanonicalUrl}\n` : '') +
+        (metaAuthor ? `Creator handle: ${metaAuthor}\n` : '') +
+        (metaTitle ? `Public caption / title: ${metaTitle}\n` : '') +
+        (metaTags.length > 0 ? `Hashtags: ${metaTags.join(' ')}\n` : '') +
+        (transcriptOrSummary
+          ? `Transcript or summary:\n"""${transcriptOrSummary.slice(0, 9000)}"""\n`
+          : '') +
+        (mediaMatch
+          ? `An actual ${mediaMatch[1].startsWith('video/') ? 'video clip' : 'screenshot frame'} is attached. Analyze its opening visual hook, framing, pacing cues, and mood directly.`
+          : autoThumbInline
+            ? `The video's official cover thumbnail image is attached automatically. Analyze its visual framing, contrast, facial expression/emotion, on-screen text cues, and lighting alongside the caption.`
+            : '');
+
+      const inlinePart = mediaMatch
+        ? {
+            mimeType:
+              mediaMatch[1].toLowerCase() === 'image/jpg'
+                ? 'image/jpeg'
+                : mediaMatch[1].toLowerCase(),
+            data: mediaMatch[2].replace(/\s+/g, ''),
+          }
+        : autoThumbInline;
+
+      const contents: ContentListUnion = inlinePart
+        ? [
+            {
+              role: 'user',
+              parts: [{ text: textPrompt }, { inlineData: inlinePart }],
+            },
+          ]
+        : textPrompt;
+
+      // Priorité : gemini-3.5-flash-lite (rapide), secours : gemini-3.8-flash
+      const response = await generateFastBibleContent(
+        ai,
+        contents,
+        {
+          systemInstruction:
+            `You are an elite short-form & storytelling viral retention strategist (TikTok, Reels, Shorts, YouTube). ` +
+            `Return crisp, concrete analysis strictly in ${languageName} as JSON matching the schema. ` +
+            `Never invent fake views/metrics; focus strictly on structural mechanics (hook 0-3s, shot pacing, emotional curve/micro-twists, comment/share trigger, visual/framing/audio style). ` +
+            `suggestedTone MUST be one of: dramatique, narratif, documentaire, suspense. ` +
+            `suggestedAspectRatio MUST be one of: 9:16, 16:9.`,
+          responseMimeType: 'application/json',
+          responseJsonSchema: {
+            type: 'object',
+            properties: {
+              hook0to3s: { type: 'string' },
+              shotPacing: { type: 'string' },
+              emotionalCurveAndTwists: { type: 'string' },
+              commentShareTrigger: { type: 'string' },
+              visualAudioStyle: { type: 'string' },
+              suggestedDurationMin: { type: 'integer' },
+              suggestedTone: { type: 'string' },
+              suggestedAspectRatio: { type: 'string' },
+              hookVariants: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    text: { type: 'string' },
+                    angle: { type: 'string' },
+                    retentionScore: { type: 'integer' },
+                  },
+                  required: ['text', 'angle', 'retentionScore'],
+                },
+              },
+              originalIdeas: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string' },
+                    topic: { type: 'string' },
+                    durationMin: { type: 'integer' },
+                    rationale: { type: 'string' },
+                  },
+                  required: ['title', 'topic', 'durationMin', 'rationale'],
+                },
+              },
+            },
+            required: [
+              'hook0to3s',
+              'shotPacing',
+              'emotionalCurveAndTwists',
+              'commentShareTrigger',
+              'visualAudioStyle',
+              'suggestedDurationMin',
+              'suggestedTone',
+              'suggestedAspectRatio',
+              'hookVariants',
+              'originalIdeas',
+            ],
+          },
+        }
+      );
+
+      const parsed = safeJsonParse<Record<string, unknown>>(response.text, {});
+      const rawHooks = Array.isArray(parsed.hookVariants) ? parsed.hookVariants : [];
+      const hookVariants = rawHooks
+        .slice(0, 3)
+        .map((item) => {
+          const obj = (item || {}) as Record<string, unknown>;
+          return {
+            text: String(obj.text || '').trim(),
+            angle: String(obj.angle || 'Accroche forte').trim(),
+            retentionScore: Math.max(50, Math.min(99, Math.round(Number(obj.retentionScore) || 82))),
+          };
+        })
+        .filter((h) => h.text.length > 0)
+        .sort((a, b) => b.retentionScore - a.retentionScore);
+
+      const rawIdeas = Array.isArray(parsed.originalIdeas) ? parsed.originalIdeas : [];
+      const originalIdeas = rawIdeas
+        .slice(0, 3)
+        .map((item, idx) => {
+          const obj = (item || {}) as Record<string, unknown>;
+          return {
+            title: String(obj.title || `Idée originale ${idx + 1}`).trim(),
+            topic: String(obj.topic || '').trim(),
+            durationMin: Math.max(1, Math.min(60, Math.round(Number(obj.durationMin) || 3))),
+            rationale: String(obj.rationale || '').trim(),
+          };
+        })
+        .filter((idea) => idea.topic.length > 0 || idea.title.length > 0);
+
+      const suggestedTone = parseTone(parsed.suggestedTone);
+      const suggestedAspectRatio = parseAspectRatio(parsed.suggestedAspectRatio || '9:16');
+
+      res.json({
+        hook0to3s: String(parsed.hook0to3s || '').trim(),
+        shotPacing: String(parsed.shotPacing || '').trim(),
+        emotionalCurveAndTwists: String(parsed.emotionalCurveAndTwists || '').trim(),
+        commentShareTrigger: String(parsed.commentShareTrigger || '').trim(),
+        visualAudioStyle: String(parsed.visualAudioStyle || '').trim(),
+        suggestedDurationMin: Math.max(
+          1,
+          Math.min(60, Math.round(Number(parsed.suggestedDurationMin) || 1))
+        ),
+        suggestedTone,
+        suggestedAspectRatio,
+        hookVariants,
+        originalIdeas,
+        canonicalUrl: resolvedCanonicalUrl || undefined,
+        thumbnailAnalyzed: Boolean(autoThumbInline),
+        modelUsed: response.modelUsed,
+      });
+    } catch (err) {
+      const mapped = mapGeminiError(err);
+      console.error('[Studio] /api/studio/analyze-tiktok error:', mapped.message);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  // 13. Dynamisation ciblée d'une seule scène (sans régénérer toute la vidéo)
+  app.post('/api/studio/boost-scene', async (req: Request, res: Response) => {
+    if (!ensureApiKey(req, res)) return;
+    const ai = getAiClient(req);
+    try {
+      const scene = req.body?.scene && typeof req.body.scene === 'object'
+        ? (req.body.scene as Record<string, unknown>)
+        : null;
+      if (!scene) {
+        res.status(400).json({ error: 'Données de scène manquantes.' });
+        return;
+      }
+
+      const goalRaw = typeof req.body?.goal === 'string' ? req.body.goal.trim().toLowerCase() : 'both';
+      const goal = goalRaw === 'shorten' || goalRaw === 'tension' ? goalRaw : 'both';
+      const languageName =
+        typeof req.body?.languageName === 'string' && req.body.languageName.trim()
+          ? req.body.languageName.trim()
+          : 'French';
+
+      const goalInstruction =
+        goal === 'shorten'
+          ? 'Tighten and shorten the voice-over line into crisp, punchy sentences (<= 14 words each) with zero filler.'
+          : goal === 'tension'
+            ? 'Amplify emotional tension, curiosity gap, and visual energy without changing the story facts.'
+            : 'Shorten overly long sentences (<= 14 words each) AND boost dramatic tension/micro-hook energy while preserving continuity.';
+
+      const response = await withTextFallback((model) =>
+        ai.models.generateContent({
+          model,
+          contents:
+            `Boost ONLY this single scene. Keep the exact same plot facts and characters.\n` +
+            `GOAL: ${goalInstruction}\n` +
+            `Write all fields strictly in ${languageName}.\n\n` +
+            `Scene #${String(scene.number ?? 1)}\n` +
+            `Current voice-over excerpt: """${String(scene.scriptExcerpt || '').slice(0, 1200)}"""\n` +
+            `Current emotion: ${String(scene.emotion || '')}\n` +
+            `Current framing: ${String(scene.framing || '')}\n` +
+            `Current cameraMotion: ${String(scene.cameraMotion || '')}\n` +
+            `Current action: ${String(scene.action || '')}\n` +
+            `Current musicMood: ${String(scene.musicMood || '')}\n` +
+            `Current soundEffects: ${String(scene.soundEffects || '')}`,
+          config: {
+            systemInstruction:
+              `You are a viral video retention editor. Improve a single scene's pacing and impact strictly in ${languageName}. ` +
+              `Return a punchier scriptExcerpt, refreshed action, emotion, framing (vary between gros plan / plan moyen / plan large), cameraMotion, musicMood, soundEffects, and a 1-sentence note explaining what improved.`,
+            responseMimeType: 'application/json',
+            responseJsonSchema: {
+              type: 'object',
+              properties: {
+                scriptExcerpt: { type: 'string' },
+                action: { type: 'string' },
+                emotion: { type: 'string' },
+                framing: { type: 'string' },
+                cameraMotion: { type: 'string' },
+                musicMood: { type: 'string' },
+                soundEffects: { type: 'string' },
+                note: { type: 'string' },
+              },
+              required: ['scriptExcerpt', 'note'],
+            },
+          },
+        })
+      );
+
+      const parsed = safeJsonParse<Record<string, unknown>>(response.text, {});
+      res.json({
+        scriptExcerpt: String(parsed.scriptExcerpt || scene.scriptExcerpt || '').trim(),
+        action: parsed.action ? String(parsed.action).trim() : undefined,
+        emotion: parsed.emotion ? String(parsed.emotion).trim() : undefined,
+        framing: parsed.framing ? String(parsed.framing).trim() : undefined,
+        cameraMotion: parsed.cameraMotion ? String(parsed.cameraMotion).trim() : undefined,
+        musicMood: parsed.musicMood ? String(parsed.musicMood).trim() : undefined,
+        soundEffects: parsed.soundEffects ? String(parsed.soundEffects).trim() : undefined,
+        note: String(parsed.note || 'Scène dynamisée.').trim(),
+      });
+    } catch (err) {
+      const mapped = mapGeminiError(err);
+      console.error('[Studio] /api/studio/boost-scene error:', mapped.message);
       res.status(mapped.status).json({ error: mapped.message });
     }
   });

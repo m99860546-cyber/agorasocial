@@ -90,15 +90,15 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
               {message}
             </p>
             {(this.state.error?.stack || this.state.componentStack) && (
-              <details className="pt-1">
-                <summary className="text-[11px] font-mono text-[#9A958C] hover:text-[#F2F0EB] cursor-pointer">
-                  Afficher la trace technique
-                </summary>
-                <pre className="mt-2 max-h-40 overflow-auto rounded-lg bg-[#141418] p-2.5 text-[10px] font-mono text-[#9A958C] whitespace-pre-wrap break-words">
+              <div className="pt-1 space-y-1.5">
+                <p className="text-[11px] font-mono text-[#9A958C]">
+                  Pile d&apos;appels (stack trace)
+                </p>
+                <pre className="max-h-56 overflow-auto rounded-lg border border-[#2A2A32] bg-[#141418] p-3 text-[10px] sm:text-[11px] font-mono text-[#D6D3CD] whitespace-pre-wrap break-words leading-relaxed">
                   {this.state.error?.stack || ''}
-                  {this.state.componentStack ? `\n${this.state.componentStack}` : ''}
+                  {this.state.componentStack ? `\n\nComposants React :${this.state.componentStack}` : ''}
                 </pre>
-              </details>
+              </div>
             )}
           </div>
 

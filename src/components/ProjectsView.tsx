@@ -4,6 +4,7 @@ import {
   Clock,
   Copy,
   Download,
+  FileJson,
   FolderOpen,
   GitBranch,
   Globe,
@@ -16,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { STYLE_LABELS, formatDurationBadge, type StudioProject } from '../types/studio';
+import { downloadTextFile, slugifyFilename } from '../lib/studioExport';
 import { resolveLanguage } from '../lib/languages';
 import { LanguagePicker } from './LanguagePicker';
 import { useI18n } from '../contexts/I18nContext';
@@ -475,6 +477,22 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       Pro
                     </span>
                   )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const filename = `${slugifyFilename(project.title)}-projet.json`;
+                    downloadTextFile(
+                      filename,
+                      JSON.stringify(project, null, 2),
+                      'application/json;charset=utf-8'
+                    );
+                  }}
+                  className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl border border-border-strong bg-obsidian/70 hover:border-gold/50 text-xs sm:text-sm font-medium text-ivory transition-colors cursor-pointer"
+                >
+                  <FileJson className="w-4 h-4 text-gold shrink-0" />
+                  <span>Exporter le projet (.json)</span>
                 </button>
 
                 <button

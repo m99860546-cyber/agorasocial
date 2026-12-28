@@ -3,6 +3,7 @@ import type { VideoEngineId } from '../lib/videoEngines';
 export type DurationMinutes = number;
 export type ScriptLanguage = string;
 export type VisualStyle = 'realiste' | 'illustration' | 'semi-realiste';
+export type NarrativeTone = 'dramatique' | 'narratif' | 'documentaire' | 'suspense';
 export type AspectRatio = '16:9' | '9:16';
 export type VoiceName = 'Charon' | 'Kore' | 'Fenrir' | 'Puck' | 'Zephyr';
 
@@ -11,7 +12,30 @@ export type StudioTab = 'creer' | 'fiches' | 'script' | 'scenes' | 'montage' | '
 export const QUICK_DURATION_PRESETS: ReadonlyArray<number> = [1, 3, 5, 10, 15, 30, 60];
 export const WORDS_PER_MINUTE = 150;
 export const TARGET_WORDS_PER_CHAPTER = 400;
-export const SCENE_BATCH_SIZE = 15;
+export const SCENE_BATCH_SIZE = 6;
+
+export const NARRATIVE_TONE_LABELS: Record<NarrativeTone, { label: string; hint: string; promptEn: string }> = {
+  dramatique: {
+    label: 'Dramatique',
+    hint: 'Émotion forte, enjeux familiaux ou personnels marqués',
+    promptEn: 'dramatic, emotionally intense, high personal stakes',
+  },
+  narratif: {
+    label: 'Narratif',
+    hint: 'Récit fluide, immersif et captivant façon conteur',
+    promptEn: 'fluid, immersive, natural storytelling narrative',
+  },
+  documentaire: {
+    label: 'Documentaire',
+    hint: 'Ton posé, factuel, crédible et analytique',
+    promptEn: 'measured, credible, factual documentary narration',
+  },
+  suspense: {
+    label: 'Suspense',
+    hint: 'Tension constante, indices progressifs et rebondissements',
+    promptEn: 'tense, suspenseful, mystery-driven with sharp twists',
+  },
+};
 
 export interface CharacterSheet {
   id: string;
@@ -21,6 +45,7 @@ export interface CharacterSheet {
   facialTraits: string;
   hairstyle: string;
   wardrobe: string;
+  accessories?: string;
   promptAnchorEn: string;
 }
 
@@ -28,6 +53,8 @@ export interface LocationSheet {
   id: string;
   name: string;
   description: string;
+  colorPalette?: string;
+  lighting?: string;
   atmosphere: string;
   promptAnchorEn: string;
 }
@@ -61,6 +88,9 @@ export interface SceneCard {
   lighting: string;
   framing: string;
   cameraMotion: string;
+  action?: string;
+  musicMood?: string;
+  soundEffects?: string;
   imagePromptEn: string;
   generatedImageUrl?: string;
   videoEngineOverride?: VideoEngineId;
@@ -114,6 +144,73 @@ export interface ChannelAuditResult {
   originalIdeas: ChannelAuditIdea[];
 }
 
+export interface TikTokMetadata {
+  url: string;
+  canonicalUrl?: string;
+  title: string;
+  authorName: string;
+  authorUrl?: string;
+  thumbnailUrl?: string;
+  hashtags: string[];
+}
+
+export interface TikTokHookVariant {
+  text: string;
+  angle: string;
+  retentionScore: number;
+}
+
+export interface TikTokOriginalIdea {
+  title: string;
+  topic: string;
+  durationMin: number;
+  rationale: string;
+}
+
+export interface TikTokAnalysisResult {
+  hook0to3s: string;
+  shotPacing: string;
+  emotionalCurveAndTwists: string;
+  commentShareTrigger: string;
+  visualAudioStyle: string;
+  suggestedDurationMin: number;
+  suggestedTone: NarrativeTone;
+  suggestedAspectRatio: AspectRatio;
+  hookVariants: TikTokHookVariant[];
+  originalIdeas: TikTokOriginalIdea[];
+  canonicalUrl?: string;
+  thumbnailAnalyzed?: boolean;
+  modelUsed?: string;
+}
+
+export interface BoostSceneResponse {
+  scriptExcerpt: string;
+  action?: string;
+  emotion?: string;
+  framing?: string;
+  cameraMotion?: string;
+  musicMood?: string;
+  soundEffects?: string;
+  note: string;
+}
+
+export interface RetentionBreakdownItem {
+  id: 'hook' | 'rhythm' | 'twists' | 'framing';
+  label: string;
+  score: number;
+  maxScore: number;
+  detail: string;
+  status: 'good' | 'warn' | 'low';
+}
+
+export interface RetentionReport {
+  score: number;
+  gradeLabel: string;
+  breakdown: RetentionBreakdownItem[];
+  suggestions: string[];
+}
+
+
 export interface StudioProject {
   id: string;
   createdAt: string;
@@ -124,6 +221,7 @@ export interface StudioProject {
   customLanguageName?: string;
   isRtl?: boolean;
   visualStyle: VisualStyle;
+  tone?: NarrativeTone;
   aspectRatio: AspectRatio;
   title: string;
   logline: string;
@@ -204,6 +302,7 @@ export interface ProjectInputParams {
   language: ScriptLanguage;
   customLanguageName: string;
   visualStyle: VisualStyle;
+  tone?: NarrativeTone;
   aspectRatio: AspectRatio;
   videoEngineId: VideoEngineId;
   nativeAudioEnabled: boolean;

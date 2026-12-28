@@ -234,13 +234,32 @@ export function getCurrentMonthKey(date: Date = new Date()): string {
   return `${year}-${month}`;
 }
 
+function getSafeStorage(): Storage | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return null;
+    }
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 export function getMonthlyUsage(monthKey: string = getCurrentMonthKey()): MonthlyUsage {
   try {
-    const raw = window.localStorage.getItem(`${MONTHLY_USAGE_KEY_PREFIX}${monthKey}`);
+    const storage = getSafeStorage();
+    if (!storage) {
+      return { month: monthKey, minutesUsed: 0, projectCount: 0 };
+    }
+    const raw = storage.getItem(`${MONTHLY_USAGE_KEY_PREFIX}${monthKey}`);
     if (!raw) {
       return { month: monthKey, minutesUsed: 0, projectCount: 0 };
     }
-    const parsed = JSON.parse(raw) as Partial<MonthlyUsage>;
+    const rawParsed: unknown = JSON.parse(raw);
+    if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
+      return { month: monthKey, minutesUsed: 0, projectCount: 0 };
+    }
+    const parsed = rawParsed as Partial<MonthlyUsage>;
     const minutesUsed =
       typeof parsed.minutesUsed === 'number' && Number.isFinite(parsed.minutesUsed) && parsed.minutesUsed >= 0
         ? Math.round(parsed.minutesUsed * 100) / 100
@@ -283,7 +302,8 @@ export function recordGeneratedProjectUsage(
     projectCount: current.projectCount + 1,
   };
   try {
-    window.localStorage.setItem(
+    const storage = getSafeStorage();
+    storage?.setItem(
       `${MONTHLY_USAGE_KEY_PREFIX}${monthKey}`,
       JSON.stringify({ minutesUsed: next.minutesUsed, projectCount: next.projectCount })
     );
@@ -295,15 +315,21 @@ export function recordGeneratedProjectUsage(
 
 export function loadStoredLicense(): StoredLicense | null {
   try {
-    const raw = window.localStorage.getItem(LICENSE_STORAGE_KEY);
+    const storage = getSafeStorage();
+    if (!storage) return null;
+    const raw = storage.getItem(LICENSE_STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoredLicense>;
+    const rawParsed: unknown = JSON.parse(raw);
+    if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
+      return null;
+    }
+    const parsed = rawParsed as Partial<StoredLicense>;
     if (typeof parsed.key !== 'string' || parsed.key.trim().length < 8) {
       return null;
     }
     const expiresAt = parseValidIsoExpiry(parsed.expiresAt);
     if (isLicenseExpired(expiresAt)) {
-      window.localStorage.removeItem(LICENSE_STORAGE_KEY);
+      storage.removeItem(LICENSE_STORAGE_KEY);
       return null;
     }
     return {
@@ -337,7 +363,9 @@ export interface LicenseActivationResult {
 
 function saveStoredLicense(payload: StoredLicense): boolean {
   try {
-    window.localStorage.setItem(LICENSE_STORAGE_KEY, JSON.stringify(payload));
+    const storage = getSafeStorage();
+    if (!storage) return false;
+    storage.setItem(LICENSE_STORAGE_KEY, JSON.stringify(payload));
     return true;
   } catch {
     return false;
@@ -472,7 +500,8 @@ export async function verifyAndActivateLicense(
 
 export function deactivateProLicense(): void {
   try {
-    window.localStorage.removeItem(LICENSE_STORAGE_KEY);
+    const storage = getSafeStorage();
+    storage?.removeItem(LICENSE_STORAGE_KEY);
   } catch {
     // ignore
   }

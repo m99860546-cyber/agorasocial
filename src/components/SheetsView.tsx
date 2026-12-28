@@ -100,13 +100,34 @@ export const SheetsView: React.FC<SheetsViewProps> = ({ project, onApplySheets, 
                 className="rounded-2xl border border-border-subtle bg-surface p-5 space-y-4"
               >
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <h4 className="font-display text-xl font-semibold text-ivory leading-snug">
-                      {char.name}
-                    </h4>
-                    <p className="text-xs font-mono text-gold mt-0.5 tabular-nums">
-                      {char.role} · {char.age} · {appearances}{' '}
-                      {appearances > 1 ? 'scènes' : 'scène'}
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <input
+                      type="text"
+                      aria-label="Nom du personnage"
+                      value={char.name}
+                      onChange={(e) => handleCharChange(char.id, 'name', e.target.value)}
+                      className="w-full rounded-lg bg-obsidian border border-border-subtle focus:border-gold px-2.5 py-1 font-display text-lg font-semibold text-ivory"
+                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        aria-label="Rôle"
+                        placeholder="Rôle"
+                        value={char.role}
+                        onChange={(e) => handleCharChange(char.id, 'role', e.target.value)}
+                        className="rounded-lg bg-obsidian border border-border-subtle focus:border-gold px-2 py-1 text-[11px] font-mono text-gold"
+                      />
+                      <input
+                        type="text"
+                        aria-label="Âge"
+                        placeholder="Âge"
+                        value={char.age}
+                        onChange={(e) => handleCharChange(char.id, 'age', e.target.value)}
+                        className="rounded-lg bg-obsidian border border-border-subtle focus:border-gold px-2 py-1 text-[11px] font-mono text-gold"
+                      />
+                    </div>
+                    <p className="text-[11px] font-mono text-stone-dim tabular-nums">
+                      {appearances} {appearances > 1 ? 'scènes' : 'scène'}
                     </p>
                   </div>
                   <button
@@ -165,6 +186,19 @@ export const SheetsView: React.FC<SheetsViewProps> = ({ project, onApplySheets, 
                   />
                 </div>
 
+                <div className="space-y-1">
+                  <label className="block text-[11px] font-mono uppercase tracking-wider text-stone-dim">
+                    Accessoires distinctifs
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ex. montre dorée, lunettes rondes, pendentif..."
+                    value={char.accessories ?? ''}
+                    onChange={(e) => handleCharChange(char.id, 'accessories', e.target.value)}
+                    className="w-full rounded-lg bg-obsidian border border-border-subtle focus:border-gold px-3 py-2 text-xs text-ivory"
+                  />
+                </div>
+
                 <div className="space-y-1.5 pt-2 border-t border-border-subtle">
                   <label className="block text-[11px] font-mono uppercase tracking-wider text-gold">
                     Ancre visuelle fixe (EN — réinjectée dans les prompts)
@@ -197,11 +231,15 @@ export const SheetsView: React.FC<SheetsViewProps> = ({ project, onApplySheets, 
                 className="rounded-2xl border border-border-subtle bg-surface p-5 space-y-4"
               >
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <h4 className="font-display text-xl font-semibold text-ivory leading-snug">
-                      {loc.name}
-                    </h4>
-                    <p className="text-xs font-mono text-gold mt-0.5 tabular-nums">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <input
+                      type="text"
+                      aria-label="Nom du lieu"
+                      value={loc.name}
+                      onChange={(e) => handleLocChange(loc.id, 'name', e.target.value)}
+                      className="w-full rounded-lg bg-obsidian border border-border-subtle focus:border-gold px-2.5 py-1 font-display text-lg font-semibold text-ivory"
+                    />
+                    <p className="text-[11px] font-mono text-gold tabular-nums">
                       {appearances} {appearances > 1 ? 'scènes' : 'scène'}
                     </p>
                   </div>
@@ -236,9 +274,36 @@ export const SheetsView: React.FC<SheetsViewProps> = ({ project, onApplySheets, 
                   />
                 </div>
 
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-mono uppercase tracking-wider text-stone-dim">
+                      Palette de couleurs
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Ex. ocre chaud, ombre bleutée, or"
+                      value={loc.colorPalette ?? ''}
+                      onChange={(e) => handleLocChange(loc.id, 'colorPalette', e.target.value)}
+                      className="w-full rounded-lg bg-obsidian border border-border-subtle focus:border-gold px-3 py-2 text-xs text-ivory"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-mono uppercase tracking-wider text-stone-dim">
+                      Éclairage
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Ex. clair-obscur tamisé, lampe chaude"
+                      value={loc.lighting ?? ''}
+                      onChange={(e) => handleLocChange(loc.id, 'lighting', e.target.value)}
+                      className="w-full rounded-lg bg-obsidian border border-border-subtle focus:border-gold px-3 py-2 text-xs text-ivory"
+                    />
+                  </div>
+                </div>
+
                 <div className="space-y-1">
                   <label className="block text-[11px] font-mono uppercase tracking-wider text-stone-dim">
-                    Atmosphère et lumière
+                    Atmosphère
                   </label>
                   <input
                     type="text"

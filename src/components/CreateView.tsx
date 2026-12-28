@@ -35,6 +35,7 @@ import {
   type UserPlan,
 } from '../lib/planService';
 import {
+  NARRATIVE_TONE_LABELS,
   QUICK_DURATION_PRESETS,
   STORY_STARTERS,
   STYLE_LABELS,
@@ -44,6 +45,7 @@ import {
   type AspectRatio,
   type GenerationDraft,
   type GenerationState,
+  type NarrativeTone,
   type ProjectInputParams,
   type StudioProject,
   type VisualStyle,
@@ -60,11 +62,13 @@ import {
   type OptionalApiKeys,
 } from '../lib/apiKeysStorage';
 import { ViralAnalyzerPanel } from './ViralAnalyzerPanel';
+import { TikTokAnalyzerPanel } from './TikTokAnalyzerPanel';
 
 interface CreateViewProps {
   form: ProjectInputParams;
   onChangeForm: (patch: Partial<ProjectInputParams>) => void;
   onGenerate: () => void;
+  onCreateFullVideo?: () => void;
   onPause: () => void;
   onCancel: () => void;
   onRetryStep: () => void;
@@ -90,6 +94,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
   form,
   onChangeForm,
   onGenerate,
+  onCreateFullVideo,
   onPause,
   onCancel,
   onRetryStep,
@@ -365,8 +370,8 @@ export const CreateView: React.FC<CreateViewProps> = ({
                 </h2>
                 <p className="text-xs sm:text-sm text-stone mt-0.5 tabular-nums font-mono">
                   {generation.error
-                    ? generation.error
-                    : `${generation.wordsGenerated.toLocaleString('fr-FR')} / ~${generation.targetWords.toLocaleString('fr-FR')} mots · ~${formatReadableDurationFromWords(generation.wordsGenerated)} à 150 mots/min`}
+                    ? `${generation.error}${elapsedSeconds > 0 && !generation.error.includes(' s)') && !generation.error.includes(' s /') ? ` (Temps écoulé : ${elapsedSeconds} s)` : ''}`
+                    : `${generation.wordsGenerated.toLocaleString('fr-FR')} / ~${generation.targetWords.toLocaleString('fr-FR')} mots · ~${formatReadableDurationFromWords(generation.wordsGenerated)} à 150 mots/min · ${elapsedSeconds} s`}
                 </p>
               </div>
             </div>
@@ -468,6 +473,19 @@ export const CreateView: React.FC<CreateViewProps> = ({
           </div>
         </section>
       )}
+
+      <TikTokAnalyzerPanel
+        language={form.language}
+        customLanguageName={form.customLanguageName}
+        onApplySimilarVideo={(patch) => {
+          if (typeof patch.duration === 'number') {
+            setDurationText(String(clampDurationMinutes(patch.duration)));
+          }
+          onChangeForm(patch);
+        }}
+        onOpenByokPanel={onOpenByokPanel}
+        onNotify={onNotify}
+      />
 
       <ViralAnalyzerPanel
         language={form.language}
@@ -816,9 +834,46 @@ export const CreateView: React.FC<CreateViewProps> = ({
             </div>
           </div>
 
-          {/* Colonne droite sur ordinateur : Style visuel, Format & Moteur vidéo IA */}
+          {/* Colonne droite sur ordinateur : Ton narratif, Style visuel, Format & Moteur vidéo IA */}
           <div className="lg:col-span-5 space-y-6 pt-5 lg:pt-0 border-t lg:border-t-0 lg:border-s border-border-subtle lg:ps-7">
             <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2 text-sm font-semibold text-ivory">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-gold" />
+                  <span>Ton narratif</span>
+                </div>
+                <span className="text-[10px] font-mono uppercase tracking-wider text-gold">
+                  Mode gratuit actif
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {(['dramatique', 'narratif', 'documentaire', 'suspense'] as NarrativeTone[]).map(
+                  (toneId) => {
+                    const active = (form.tone ?? 'dramatique') === toneId;
+                    return (
+                      <button
+                        key={toneId}
+                        type="button"
+                        disabled={generation.isRunning}
+                        onClick={() => onChangeForm({ tone: toneId })}
+                        className={`min-h-[44px] rounded-xl border px-3 py-2 text-xs sm:text-sm font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                          active
+                            ? 'border-gold bg-gold/15 text-gold'
+                            : 'border-border-subtle bg-obsidian/70 text-stone hover:border-border-strong hover:text-ivory'
+                        }`}
+                      >
+                        <span className="block font-semibold">{NARRATIVE_TONE_LABELS[toneId].label}</span>
+                        <span className="block text-[10px] font-normal text-stone-dim leading-tight mt-0.5">
+                          {NARRATIVE_TONE_LABELS[toneId].hint}
+                        </span>
+                      </button>
+                    );
+                  }
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-3 pt-4 border-t border-border-subtle">
               <div className="flex items-center gap-2 text-sm font-semibold text-ivory">
                 <Clapperboard className="w-4 h-4 text-gold" />
                 <span>Style visuel</span>
@@ -962,23 +1017,37 @@ export const CreateView: React.FC<CreateViewProps> = ({
             </span>
           </p>
 
-          <button
-            type="submit"
-            disabled={!canSubmit}
-            className="w-full sm:w-auto min-h-[52px] inline-flex items-center justify-center gap-2.5 px-7 py-3.5 rounded-xl bg-crimson hover:bg-crimson-hover disabled:bg-surface-elevated disabled:text-stone-dim disabled:border disabled:border-border-subtle text-ivory text-base font-semibold transition-colors shadow-lg shadow-crimson/20 cursor-pointer disabled:cursor-not-allowed"
-          >
-            {generation.isRunning ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                {t.create.generatingBtn}
-              </>
-            ) : (
-              <>
-                <Sparkles className="w-4 h-4" />
-                {t.btn.generate}
-              </>
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full sm:w-auto">
+            {onCreateFullVideo && (
+              <button
+                type="button"
+                disabled={!canSubmit}
+                onClick={onCreateFullVideo}
+                className="w-full sm:w-auto min-h-[52px] inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl border border-gold/60 bg-gold/12 hover:bg-gold/20 disabled:bg-surface-elevated disabled:text-stone-dim disabled:border-border-subtle text-gold text-sm sm:text-base font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed"
+              >
+                <Film className="w-4 h-4 shrink-0" />
+                <span>Créer la vidéo complète</span>
+              </button>
             )}
-          </button>
+
+            <button
+              type="submit"
+              disabled={!canSubmit}
+              className="w-full sm:w-auto min-h-[52px] inline-flex items-center justify-center gap-2.5 px-7 py-3.5 rounded-xl bg-crimson hover:bg-crimson-hover disabled:bg-surface-elevated disabled:text-stone-dim disabled:border disabled:border-border-subtle text-ivory text-base font-semibold transition-colors shadow-lg shadow-crimson/20 cursor-pointer disabled:cursor-not-allowed"
+            >
+              {generation.isRunning ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  {t.create.generatingBtn}
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-4 h-4" />
+                  {t.btn.generate}
+                </>
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Retour temps réel sous le bouton pendant la génération */}

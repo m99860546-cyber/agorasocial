@@ -2,23 +2,41 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
   Download,
   Film,
   ImagePlus,
   Loader2,
   Lock,
+  Mic,
   MoveRight,
   Music,
   Play,
   RotateCcw,
+  Sparkles,
   Square,
   Subtitles,
   Trash2,
   Upload,
   Volume2,
+  Zap,
 } from 'lucide-react';
-import type { StudioProject, SubtitleStyleId } from '../types/studio';
-import { buildFullProjectTxt, downloadTextFile, slugifyFilename } from '../lib/studioExport';
+import type {
+  PublicationPack,
+  StudioProject,
+  SubtitleStyleId,
+  ThumbnailConcept,
+} from '../types/studio';
+import {
+  assembleFluidScript,
+  buildAutoChaptersBlock,
+  buildFullProjectTxt,
+  copyTextToClipboard,
+  downloadTextFile,
+  slugifyFilename,
+} from '../lib/studioExport';
 import {
   buildAutoShortSubtitles,
   exportCuesToSrt,
@@ -28,22 +46,49 @@ import {
   type SubtitleCue,
 } from '../lib/subtitles';
 import {
+  CROSSFADE_DURATION_SEC,
   computeSceneTimeline,
   decodeAudioDuration,
   drawAnimatedSceneFrame,
   loadImageElement,
+  loadVideoElement,
   pickSupportedVideoMimeType,
+  type DrawableMedia,
 } from '../lib/videoRenderer';
 import { resolveLanguage } from '../lib/languages';
 import { useI18n } from '../contexts/I18nContext';
 import { canExportContinuous, type UserPlan } from '../lib/planService';
+import { composeCleanDescription } from '../lib/publicationPackUtils';
+import {
+  generatePublicationPack,
+  generateSceneImage,
+  generateThumbnailConcepts,
+} from '../lib/studioApi';
+import type { OptionalApiKeys } from '../lib/apiKeysStorage';
+import { computeRetentionReport } from '../lib/retentionScore';
 
 interface MontageViewProps {
   project: StudioProject;
+  apiKeys?: OptionalApiKeys;
   userPlan: UserPlan;
   onOpenUpgrade: (notice?: string) => void;
   onUpdateSubtitleStyle: (style: SubtitleStyleId) => void;
+  onSaveSceneImage?: (sceneNumber: number, imageUrl: string) => void;
+  onSavePublicationPack?: (pack: PublicationPack) => void;
+  onSaveThumbnailConcepts?: (concepts: ThumbnailConcept[]) => void;
   onNotify: (message: string, tone?: 'ok' | 'err') => void;
+}
+
+interface SceneMediaItem {
+  url: string;
+  kind: 'image' | 'video';
+  name?: string;
+}
+
+interface SceneAudioItem {
+  name: string;
+  url: string;
+  durationSec: number;
 }
 
 interface ExportResult {
@@ -68,9 +113,13 @@ function formatBytes(bytes: number): string {
 
 export const MontageView: React.FC<MontageViewProps> = ({
   project,
+  apiKeys,
   userPlan,
   onOpenUpgrade,
   onUpdateSubtitleStyle,
+  onSaveSceneImage,
+  onSavePublicationPack,
+  onSaveThumbnailConcepts,
   onNotify,
 }) => {
   const { t } = useI18n();
@@ -84,26 +133,33 @@ export const MontageView: React.FC<MontageViewProps> = ({
     [project.scenes]
   );
   const isPortrait = project.aspectRatio === '9:16';
-  const canvasWidth = isPortrait ? 720 : 1280;
-  const canvasHeight = isPortrait ? 1280 : 720;
+  const canvasWidth = isPortrait ? 1080 : 1920;
+  const canvasHeight = isPortrait ? 1920 : 1080;
 
-  // Map sceneNumber -> image URL (object URL or generated data URL)
-  const [sceneImageUrls, setSceneImageUrls] = useState<Record<number, string>>(() => {
-    const initial: Record<number, string> = {};
+  // Map sceneNumber -> image or video media item
+  const [sceneMediaMap, setSceneMediaMap] = useState<Record<number, SceneMediaItem>>(() => {
+    const initial: Record<number, SceneMediaItem> = {};
     for (const s of safeScenes) {
-      if (s?.generatedImageUrl) initial[s.number] = s.generatedImageUrl;
+      if (s?.generatedImageUrl) {
+        initial[s.number] = { url: s.generatedImageUrl, kind: 'image' };
+      }
     }
     return initial;
   });
 
-  // Synchronize newly generated images from Scènes tab without overwriting user-imported ones
+  // Per-scene imported voice-over audio files
+  const [sceneAudioMap, setSceneAudioMap] = useState<Record<number, SceneAudioItem>>({});
+  const [generatingSceneNum, setGeneratingSceneNum] = useState<number | null>(null);
+  const [useBrowserVoicePreview, setUseBrowserVoicePreview] = useState<boolean>(false);
+
+  // Synchronize newly generated images from Scènes tab without overwriting user-imported media
   useEffect(() => {
-    setSceneImageUrls((prev) => {
+    setSceneMediaMap((prev) => {
       let changed = false;
       const next = { ...prev };
       for (const s of safeScenes) {
         if (s?.generatedImageUrl && !next[s.number]) {
-          next[s.number] = s.generatedImageUrl;
+          next[s.number] = { url: s.generatedImageUrl, kind: 'image' };
           changed = true;
         }
       }
@@ -136,18 +192,24 @@ export const MontageView: React.FC<MontageViewProps> = ({
   const [exportProgressPct, setExportProgressPct] = useState<number>(0);
   const [exportElapsedSec, setExportElapsedSec] = useState<number>(0);
   const [exportDurationSec, setExportDurationSec] = useState<number>(0);
+  const [exportSceneCurrent, setExportSceneCurrent] = useState<number>(0);
+  const [exportSceneTotal, setExportSceneTotal] = useState<number>(0);
   const [exportLabel, setExportLabel] = useState<string>('');
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [segmentMinutes, setSegmentMinutes] = useState<number>(10);
+  const [showRoadmap, setShowRoadmap] = useState<boolean>(true);
+  const [copiedRoadmapKey, setCopiedRoadmapKey] = useState<string | null>(null);
+  const [isGeneratingMontagePack, setIsGeneratingMontagePack] = useState<boolean>(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const loadedImagesRef = useRef<Map<number, HTMLImageElement>>(new Map());
+  const loadedMediaRef = useRef<Map<number, { url: string; media: DrawableMedia }>>(new Map());
   const objectUrlsToRevokeRef = useRef<Set<string>>(new Set());
 
   const rafRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const voiceSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const sceneAudioSourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const musicSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const musicGainRef = useRef<GainNode | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -155,19 +217,39 @@ export const MontageView: React.FC<MontageViewProps> = ({
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const previewStartWallRef = useRef<number>(0);
   const previewOffsetRef = useRef<number>(0);
+  const lastSpokenSceneRef = useRef<number | null>(null);
+  const lastActiveVideoNumRef = useRef<number | null>(null);
 
   const mimeInfo = useMemo(() => pickSupportedVideoMimeType(), []);
+  const resolvedLang = useMemo(
+    () => resolveLanguage(project.language, project.customLanguageName),
+    [project.language, project.customLanguageName]
+  );
   const isRtl = useMemo(
-    () => Boolean(project.isRtl ?? resolveLanguage(project.language, project.customLanguageName).rtl),
-    [project.isRtl, project.language, project.customLanguageName]
+    () => Boolean(project.isRtl ?? resolvedLang.rtl),
+    [project.isRtl, resolvedLang.rtl]
   );
 
+  const sceneAudioDurations = useMemo(() => {
+    const out: Record<number, number> = {};
+    for (const [k, item] of Object.entries(sceneAudioMap)) {
+      if (item?.durationSec > 0) out[Number(k)] = item.durationSec;
+    }
+    return out;
+  }, [sceneAudioMap]);
+
   const { timeline, totalDurationSec } = useMemo(
-    () => computeSceneTimeline(project.scenes, voiceFile?.durationSec || undefined),
-    [project.scenes, voiceFile?.durationSec]
+    () => computeSceneTimeline(project.scenes, voiceFile?.durationSec || undefined, sceneAudioDurations),
+    [project.scenes, voiceFile?.durationSec, sceneAudioDurations]
+  );
+
+  const perSceneAudioCount = useMemo(
+    () => Object.keys(sceneAudioMap).length,
+    [sceneAudioMap]
   );
 
   const isLongVideo = totalDurationSec > 15 * 60;
+  const retentionReport = useMemo(() => computeRetentionReport(project), [project]);
 
   const exportSegments = useMemo(() => {
     const segLenSec = Math.max(60, segmentMinutes * 60);
@@ -200,8 +282,8 @@ export const MontageView: React.FC<MontageViewProps> = ({
   }, [customSrtCues, project.scenes, totalDurationSec]);
 
   const illustratedCount = useMemo(
-    () => project.scenes.filter((s) => Boolean(sceneImageUrls[s.number])).length,
-    [project.scenes, sceneImageUrls]
+    () => project.scenes.filter((s) => Boolean(sceneMediaMap[s.number])).length,
+    [project.scenes, sceneMediaMap]
   );
 
   const generatedCount = useMemo(
@@ -220,28 +302,37 @@ export const MontageView: React.FC<MontageViewProps> = ({
     }
   }, [musicVolumePct]);
 
-  // Preload HTMLImageElements whenever sceneImageUrls change
+  // Preload HTMLImageElement / HTMLVideoElement whenever sceneMediaMap changes
   useEffect(() => {
     let cancelled = false;
-    const map = loadedImagesRef.current;
+    const map = loadedMediaRef.current;
 
     for (const key of Array.from(map.keys())) {
-      if (!sceneImageUrls[key]) map.delete(key);
+      if (!sceneMediaMap[key]) {
+        const prevEntry = map.get(key);
+        if (prevEntry && typeof HTMLVideoElement !== 'undefined' && prevEntry.media instanceof HTMLVideoElement) {
+          prevEntry.media.pause();
+        }
+        map.delete(key);
+      }
     }
 
     const loadAll = async () => {
       await Promise.all(
-        Object.entries(sceneImageUrls).map(async ([numStr, url]) => {
+        Object.entries(sceneMediaMap).map(async ([numStr, item]) => {
           const sceneNum = Number(numStr);
           const existing = map.get(sceneNum);
-          if (existing && existing.src === url) return;
+          if (existing && existing.url === item.url) return;
           try {
-            const img = await loadImageElement(url);
+            const media =
+              item.kind === 'video'
+                ? await loadVideoElement(item.url)
+                : await loadImageElement(item.url);
             if (!cancelled) {
-              map.set(sceneNum, img);
+              map.set(sceneNum, { url: item.url, media });
             }
           } catch {
-            // ignore broken image
+            // fallback stylized card will render cleanly
           }
         })
       );
@@ -255,27 +346,50 @@ export const MontageView: React.FC<MontageViewProps> = ({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sceneImageUrls, canvasWidth, canvasHeight]);
+  }, [sceneMediaMap, canvasWidth, canvasHeight]);
 
   const drawFrameAtTime = useCallback(
-    (timeSec: number) => {
+    (timeSec: number, isPlaying = false) => {
       const canvas = canvasRef.current;
       if (!canvas || timeline.length === 0) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
       const clampedTime = Math.max(0, Math.min(totalDurationSec, timeSec));
-      let activeItem = timeline[timeline.length - 1];
+      let activeIdx = timeline.length - 1;
       for (let i = 0; i < timeline.length; i++) {
         if (clampedTime >= timeline[i].startSec && clampedTime < timeline[i].endSec) {
-          activeItem = timeline[i];
+          activeIdx = i;
           break;
         }
       }
+      const activeItem = timeline[activeIdx];
+      const prevItem = activeIdx > 0 ? timeline[activeIdx - 1] : null;
 
       const elapsedInScene = Math.max(0, clampedTime - activeItem.startSec);
       const progress = Math.max(0, Math.min(1, elapsedInScene / activeItem.durationSec));
-      const img = loadedImagesRef.current.get(activeItem.scene.number) ?? null;
+      const activeMedia = loadedMediaRef.current.get(activeItem.scene.number)?.media ?? null;
+      const prevMedia = prevItem
+        ? (loadedMediaRef.current.get(prevItem.scene.number)?.media ?? null)
+        : null;
+
+      // Sync HTML5 video clip playback smoothly
+      if (isPlaying) {
+        if (activeMedia && typeof HTMLVideoElement !== 'undefined' && activeMedia instanceof HTMLVideoElement) {
+          if (lastActiveVideoNumRef.current !== activeItem.scene.number) {
+            lastActiveVideoNumRef.current = activeItem.scene.number;
+            try {
+              activeMedia.currentTime = 0;
+            } catch {
+              // ignore seek error before metadata
+            }
+          }
+          if (activeMedia.paused) {
+            void activeMedia.play().catch(() => undefined);
+          }
+        }
+      }
+
       const activeCue = showSubtitles
         ? findActiveSubtitleCue(activeSubtitles, clampedTime)
         : null;
@@ -295,7 +409,7 @@ export const MontageView: React.FC<MontageViewProps> = ({
         ctx,
         width: canvasWidth,
         height: canvasHeight,
-        image: img,
+        image: activeMedia,
         scene: activeItem.scene,
         progress,
         elapsedInScene,
@@ -304,6 +418,9 @@ export const MontageView: React.FC<MontageViewProps> = ({
         isRtl,
         subtitleStyle,
         cueProgress,
+        prevImage: prevMedia,
+        prevScene: prevItem?.scene ?? null,
+        crossfadeSec: CROSSFADE_DURATION_SEC,
       });
     },
     [
@@ -343,6 +460,14 @@ export const MontageView: React.FC<MontageViewProps> = ({
     } catch {
       // already stopped
     }
+    for (const src of sceneAudioSourcesRef.current) {
+      try {
+        src.stop();
+      } catch {
+        // already stopped
+      }
+    }
+    sceneAudioSourcesRef.current = [];
     try {
       musicSourceRef.current?.stop();
     } catch {
@@ -351,6 +476,26 @@ export const MontageView: React.FC<MontageViewProps> = ({
     voiceSourceRef.current = null;
     musicSourceRef.current = null;
     musicGainRef.current = null;
+    lastActiveVideoNumRef.current = null;
+    lastSpokenSceneRef.current = null;
+
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
+
+    for (const entry of loadedMediaRef.current.values()) {
+      if (typeof HTMLVideoElement !== 'undefined' && entry.media instanceof HTMLVideoElement) {
+        try {
+          entry.media.pause();
+        } catch {
+          // ignore
+        }
+      }
+    }
 
     if (audioCtxRef.current) {
       void audioCtxRef.current.close().catch(() => undefined);
@@ -451,6 +596,35 @@ export const MontageView: React.FC<MontageViewProps> = ({
         if (offsetSec < decoded.duration) {
           src.start(0, Math.max(0, offsetSec));
         }
+      } else if (Object.keys(sceneAudioMap).length > 0) {
+        const created: AudioBufferSourceNode[] = [];
+        for (const item of timeline) {
+          const audioEntry = sceneAudioMap[item.scene.number];
+          if (!audioEntry?.url) continue;
+          if (item.endSec <= offsetSec) continue;
+          try {
+            const resp = await fetch(audioEntry.url);
+            const buf = await resp.arrayBuffer();
+            const decoded = await ctx.decodeAudioData(buf);
+            const src = ctx.createBufferSource();
+            src.buffer = decoded;
+            if (connectToSpeakers) src.connect(ctx.destination);
+            if (destination) src.connect(destination);
+            if (item.startSec >= offsetSec) {
+              const delay = Math.max(0, item.startSec - offsetSec);
+              src.start(ctx.currentTime + delay, 0);
+            } else {
+              const inClipOffset = Math.min(decoded.duration - 0.05, Math.max(0, offsetSec - item.startSec));
+              if (inClipOffset < decoded.duration) {
+                src.start(ctx.currentTime, inClipOffset);
+              }
+            }
+            created.push(src);
+          } catch {
+            // ignore corrupted single-scene audio file
+          }
+        }
+        sceneAudioSourcesRef.current = created;
       }
 
       if (musicFile?.url) {
@@ -474,7 +648,7 @@ export const MontageView: React.FC<MontageViewProps> = ({
 
       return { ctx, destination };
     },
-    [voiceFile, musicFile, musicVolumePct]
+    [voiceFile, sceneAudioMap, timeline, musicFile, musicVolumePct]
   );
 
   const handleTogglePreview = async () => {
@@ -492,10 +666,11 @@ export const MontageView: React.FC<MontageViewProps> = ({
     const startOffset = currentTimeSec >= totalDurationSec - 0.5 ? 0 : currentTimeSec;
     setCurrentTimeSec(startOffset);
     setIsPreviewing(true);
+    lastSpokenSceneRef.current = null;
 
     try {
       let audioCtx: AudioContext | null = null;
-      if (voiceFile || musicFile) {
+      if (voiceFile || perSceneAudioCount > 0 || musicFile) {
         const graph = await prepareAudioGraph(startOffset, true, false);
         audioCtx = graph.ctx;
       }
@@ -508,19 +683,44 @@ export const MontageView: React.FC<MontageViewProps> = ({
         const elapsed = previewOffsetRef.current + (now - previewStartWallRef.current);
 
         if (elapsed >= totalDurationSec) {
-          drawFrameAtTime(totalDurationSec);
+          drawFrameAtTime(totalDurationSec, false);
           setCurrentTimeSec(0);
           stopAudioAndRaf();
           setIsPreviewing(false);
           return;
         }
 
-        drawFrameAtTime(elapsed);
+        // Optional built-in browser speechSynthesis preview when no voice file is loaded
+        if (
+          useBrowserVoicePreview &&
+          !voiceFile &&
+          perSceneAudioCount === 0 &&
+          typeof window !== 'undefined' &&
+          'speechSynthesis' in window
+        ) {
+          const currentSceneItem = timeline.find(
+            (it) => elapsed >= it.startSec && elapsed < it.endSec
+          );
+          if (currentSceneItem && lastSpokenSceneRef.current !== currentSceneItem.scene.number) {
+            lastSpokenSceneRef.current = currentSceneItem.scene.number;
+            try {
+              window.speechSynthesis.cancel();
+              const utt = new SpeechSynthesisUtterance(currentSceneItem.scene.scriptExcerpt);
+              utt.lang = resolvedLang.bcp47;
+              utt.rate = 0.98;
+              window.speechSynthesis.speak(utt);
+            } catch {
+              // ignore speech synthesis errors
+            }
+          }
+        }
+
+        drawFrameAtTime(elapsed, true);
         setCurrentTimeSec(elapsed);
         rafRef.current = requestAnimationFrame(tick);
       };
 
-      drawFrameAtTime(startOffset);
+      drawFrameAtTime(startOffset, true);
       rafRef.current = requestAnimationFrame(tick);
     } catch (err) {
       stopAudioAndRaf();
@@ -569,6 +769,8 @@ export const MontageView: React.FC<MontageViewProps> = ({
     setExportProgressPct(0);
     setExportElapsedSec(0);
     setExportDurationSec(clipDurationSec);
+    setExportSceneCurrent(1);
+    setExportSceneTotal(timeline.length);
     setExportLabel(customLabel || '');
     exportCancelledRef.current = false;
     setIsExporting(true);
@@ -582,12 +784,12 @@ export const MontageView: React.FC<MontageViewProps> = ({
     await requestWakeLock();
 
     try {
-      drawFrameAtTime(clampedStart);
+      drawFrameAtTime(clampedStart, true);
       const canvasStream = canvas.captureStream(30);
       const combinedTracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
 
       let audioCtx: AudioContext | null = null;
-      if (voiceFile || musicFile) {
+      if (voiceFile || perSceneAudioCount > 0 || musicFile) {
         const graph = await prepareAudioGraph(clampedStart, false, true);
         audioCtx = graph.ctx;
         if (graph.destination) {
@@ -597,8 +799,8 @@ export const MontageView: React.FC<MontageViewProps> = ({
 
       const mixedStream = new MediaStream(combinedTracks);
       const options: MediaRecorderOptions = mimeInfo.mimeType
-        ? { mimeType: mimeInfo.mimeType, videoBitsPerSecond: isPortrait ? 3_000_000 : 3_800_000 }
-        : { videoBitsPerSecond: isPortrait ? 3_000_000 : 3_800_000 };
+        ? { mimeType: mimeInfo.mimeType, videoBitsPerSecond: isPortrait ? 5_500_000 : 6_500_000 }
+        : { videoBitsPerSecond: isPortrait ? 5_500_000 : 6_500_000 };
 
       const recorder = new MediaRecorder(mixedStream, options);
       mediaRecorderRef.current = recorder;
@@ -628,11 +830,15 @@ export const MontageView: React.FC<MontageViewProps> = ({
         const elapsed = Math.max(0, now - startTime);
         const absoluteTime = Math.min(clampedEnd, clampedStart + elapsed);
 
-        drawFrameAtTime(absoluteTime);
+        drawFrameAtTime(absoluteTime, true);
 
         if (elapsed - lastUiUpdate >= 0.2 || elapsed >= clipDurationSec) {
           lastUiUpdate = elapsed;
           const pct = Math.min(100, Math.round((elapsed / clipDurationSec) * 100));
+          const activeItem =
+            timeline.find((it) => absoluteTime >= it.startSec && absoluteTime < it.endSec) ??
+            timeline[timeline.length - 1];
+          setExportSceneCurrent(activeItem?.scene.number ?? 1);
           setExportProgressPct(pct);
           setExportElapsedSec(Math.min(clipDurationSec, elapsed));
           setCurrentTimeSec(absoluteTime);
@@ -701,12 +907,18 @@ export const MontageView: React.FC<MontageViewProps> = ({
     onNotify('Pack CapCut téléchargé (.srt + .txt).');
   };
 
-  const handleImportSingleImage = (sceneNumber: number, file: File | null) => {
+  const handleImportSingleMedia = (sceneNumber: number, file: File | null) => {
     if (!file) return;
+    const isVideo = file.type.startsWith('video/') || /\.(mp4|webm|mov|m4v)$/i.test(file.name);
     const url = URL.createObjectURL(file);
     objectUrlsToRevokeRef.current.add(url);
-    setSceneImageUrls((prev) => ({ ...prev, [sceneNumber]: url }));
-    onNotify(`Image importée pour la scène ${String(sceneNumber).padStart(2, '0')}.`);
+    setSceneMediaMap((prev) => ({
+      ...prev,
+      [sceneNumber]: { url, kind: isVideo ? 'video' : 'image', name: file.name },
+    }));
+    onNotify(
+      `${isVideo ? 'Vidéo' : 'Image'} importée pour la scène ${String(sceneNumber).padStart(2, '0')}.`
+    );
   };
 
   const handleBulkImportImages = (files: FileList | null) => {
@@ -714,24 +926,30 @@ export const MontageView: React.FC<MontageViewProps> = ({
     const sorted = Array.from(files).sort((a, b) =>
       a.name.localeCompare(b.name, 'fr', { numeric: true })
     );
-    const nextPatch: Record<number, string> = {};
+    const nextPatch: Record<number, SceneMediaItem> = {};
     let assigned = 0;
     for (let i = 0; i < sorted.length && i < project.scenes.length; i++) {
-      const url = URL.createObjectURL(sorted[i]);
+      const f = sorted[i];
+      const isVideo = f.type.startsWith('video/') || /\.(mp4|webm|mov|m4v)$/i.test(f.name);
+      const url = URL.createObjectURL(f);
       objectUrlsToRevokeRef.current.add(url);
-      nextPatch[project.scenes[i].number] = url;
+      nextPatch[project.scenes[i].number] = {
+        url,
+        kind: isVideo ? 'video' : 'image',
+        name: f.name,
+      };
       assigned++;
     }
-    setSceneImageUrls((prev) => ({ ...prev, ...nextPatch }));
-    onNotify(`${assigned} ${assigned > 1 ? 'images associées' : 'image associée'} aux scènes 01 à ${String(assigned).padStart(2, '0')}.`);
+    setSceneMediaMap((prev) => ({ ...prev, ...nextPatch }));
+    onNotify(`${assigned} ${assigned > 1 ? 'médias associés' : 'média associé'} aux scènes 01 à ${String(assigned).padStart(2, '0')}.`);
   };
 
   const handleReuseGeneratedImages = () => {
-    const patch: Record<number, string> = {};
+    const patch: Record<number, SceneMediaItem> = {};
     let count = 0;
     for (const s of project.scenes) {
       if (s.generatedImageUrl) {
-        patch[s.number] = s.generatedImageUrl;
+        patch[s.number] = { url: s.generatedImageUrl, kind: 'image' };
         count++;
       }
     }
@@ -739,16 +957,71 @@ export const MontageView: React.FC<MontageViewProps> = ({
       onNotify("Aucune image générée trouvée dans l'onglet Scènes.", 'err');
       return;
     }
-    setSceneImageUrls((prev) => ({ ...prev, ...patch }));
+    setSceneMediaMap((prev) => ({ ...prev, ...patch }));
     onNotify(`${count} ${count > 1 ? 'images générées réutilisées' : 'image générée réutilisée'}.`);
   };
 
-  const handleRemoveSceneImage = (sceneNumber: number) => {
-    setSceneImageUrls((prev) => {
+  const handleRemoveSceneMedia = (sceneNumber: number) => {
+    setSceneMediaMap((prev) => {
       const next = { ...prev };
       delete next[sceneNumber];
       return next;
     });
+  };
+
+  const handleImportSceneAudio = async (sceneNumber: number, file: File | null) => {
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    objectUrlsToRevokeRef.current.add(url);
+    const durationSec = await decodeAudioDuration(url);
+    setSceneAudioMap((prev) => ({
+      ...prev,
+      [sceneNumber]: { name: file.name, url, durationSec },
+    }));
+    onNotify(
+      `Voix off importée pour la scène ${String(sceneNumber).padStart(2, '0')}${durationSec > 0 ? ` (${formatSecondsCompact(durationSec)})` : ''}.`
+    );
+  };
+
+  const handleRemoveSceneAudio = (sceneNumber: number) => {
+    setSceneAudioMap((prev) => {
+      const next = { ...prev };
+      delete next[sceneNumber];
+      return next;
+    });
+  };
+
+  const handleGenerateSceneVisual = async (sceneNumber: number, promptEn: string) => {
+    if (!apiKeys?.gemini?.trim()) {
+      onNotify(
+        'Aucune clé API Gemini renseignée dans « Clés » : la carte visuelle stylisée automatique est utilisée gratuitement.',
+        'err'
+      );
+      return;
+    }
+    setGeneratingSceneNum(sceneNumber);
+    try {
+      const res = await generateSceneImage({
+        prompt: promptEn,
+        aspectRatio: project.aspectRatio,
+      });
+      if (res?.imageUrl) {
+        onSaveSceneImage?.(sceneNumber, res.imageUrl);
+        setSceneMediaMap((prev) => ({
+          ...prev,
+          [sceneNumber]: { url: res.imageUrl, kind: 'image' },
+        }));
+        onNotify(`Visuel généré pour la scène ${String(sceneNumber).padStart(2, '0')}.`);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Impossible de générer le visuel — carte stylisée conservée.';
+      onNotify(msg, 'err');
+    } finally {
+      setGeneratingSceneNum(null);
+    }
   };
 
   const handleImportVoice = async (file: File | null) => {
@@ -815,21 +1088,86 @@ export const MontageView: React.FC<MontageViewProps> = ({
   const activeExportTotal = exportDurationSec > 0 ? exportDurationSec : totalDurationSec;
   const remainingSec = Math.max(0, activeExportTotal - exportElapsedSec);
 
+  const handleCopyRoadmapText = async (key: string, text: string, label: string) => {
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      setCopiedRoadmapKey(key);
+      onNotify(`${label} copié.`);
+      window.setTimeout(() => setCopiedRoadmapKey((k) => (k === key ? null : k)), 1800);
+    } else {
+      onNotify('Impossible de copier automatiquement.', 'err');
+    }
+  };
+
+  const handleGeneratePackAndThumbnail = async () => {
+    setIsGeneratingMontagePack(true);
+    try {
+      const assembled =
+        project.assembledScript && project.assembledScript.trim().length > 0
+          ? project.assembledScript.trim()
+          : assembleFluidScript(project.chapters);
+      if (onSavePublicationPack) {
+        const chaptersBlock = buildAutoChaptersBlock(project);
+        const pack = await generatePublicationPack({
+          title: project.title,
+          logline: project.logline || project.topic,
+          hook: project.hook || '',
+          chaptersBlock,
+          scriptDigest: assembled.slice(0, 2600),
+          languageName: resolvedLang.geminiName,
+          durationMinutes: project.duration,
+        });
+        onSavePublicationPack(pack);
+      }
+      if (onSaveThumbnailConcepts && (!project.thumbnailConcepts || project.thumbnailConcepts.length === 0)) {
+        const res = await generateThumbnailConcepts({
+          title: project.title,
+          logline: project.logline || project.topic,
+          hook: project.hook || '',
+          format: project.aspectRatio,
+          visualStyle: project.visualStyle,
+          languageName: resolvedLang.geminiName,
+          characters: project.characters,
+          locations: project.locations,
+        });
+        onSaveThumbnailConcepts(res.concepts);
+      }
+      onNotify('Pack Publication & concept de miniature mis à jour.');
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Impossible de générer le pack publication.';
+      onNotify(msg, 'err');
+    } finally {
+      setIsGeneratingMontagePack(false);
+    }
+  };
+
+  const montagePack = project.publicationPack;
+  const montageDescription = montagePack
+    ? composeCleanDescription(
+        montagePack.description,
+        montagePack.chaptersBlock || buildAutoChaptersBlock(project)
+      )
+    : '';
+  const montageThumb = project.thumbnailConcepts?.[0] ?? null;
+
   return (
     <div className="space-y-7">
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-border-subtle pb-5">
         <div className="space-y-1.5">
           <p className="text-xs font-mono uppercase tracking-[0.2em] text-gold tabular-nums">
-            Assemblage 100 % navigateur · {canvasWidth}×{canvasHeight} ({project.aspectRatio}) ·{' '}
-            {illustratedCount}/{project.scenes.length} scènes illustrées
+            Assemblage 100 % navigateur · {canvasWidth}×{canvasHeight} · 30 ips ({project.aspectRatio}) ·{' '}
+            {illustratedCount}/{project.scenes.length} médias ({project.scenes.length - illustratedCount} cartes auto)
           </p>
           <h2 className="text-2xl sm:text-3xl font-display font-semibold text-ivory">
             Montage vidéo
           </h2>
           <p className="text-sm text-stone max-w-2xl leading-relaxed">
-            Animez vos images selon les mouvements caméra de chaque scène, mixez la voix off et
-            une musique de fond (0 à 30 %), affichez les sous-titres et exportez directement la
-            vidéo sans serveur externe.
+            Mouvement fluide Ken Burns + fondu enchaîné 0,4 s entre scènes, cartes stylisées
+            automatiques si aucun média n&apos;est importé, voix off globale ou par scène, et
+            export direct Full HD (.webm / .mp4).
           </p>
         </div>
 
@@ -967,6 +1305,31 @@ export const MontageView: React.FC<MontageViewProps> = ({
           </div>
         </div>
 
+        {/* Contrôle qualité & Score de rétention avant export */}
+        <div className="rounded-xl border border-border-strong bg-obsidian/70 px-4 py-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-ivory">
+              <Zap className="w-3.5 h-3.5 text-gold shrink-0" />
+              Score de rétention avant export :{' '}
+              <span className="font-mono text-gold tabular-nums">
+                {retentionReport.score}/100
+              </span>
+            </span>
+            <span className="font-mono text-[11px] text-stone">{retentionReport.gradeLabel}</span>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-surface-elevated overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-crimson via-crimson-soft to-gold transition-all duration-300"
+              style={{ width: `${Math.max(4, Math.min(100, retentionReport.score))}%` }}
+            />
+          </div>
+          {retentionReport.suggestions[0] && (
+            <p className="text-[11px] text-stone leading-snug">
+              Conseil : {retentionReport.suggestions[0]}
+            </p>
+          )}
+        </div>
+
         {/* Avertissement écran allumé + boutons Prévisualiser / Exporter */}
         <div className="rounded-xl border border-gold/35 bg-gold/5 px-4 py-3 flex items-start gap-2.5 text-xs sm:text-sm text-ivory/90">
           <AlertTriangle className="w-4 h-4 text-gold shrink-0 mt-0.5" />
@@ -1019,7 +1382,7 @@ export const MontageView: React.FC<MontageViewProps> = ({
           )}
         </div>
 
-        {/* Barre de progression d'export */}
+        {/* Barre de progression scène par scène */}
         {isExporting && (
           <div
             aria-live="polite"
@@ -1028,7 +1391,9 @@ export const MontageView: React.FC<MontageViewProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm">
               <span className="inline-flex items-center gap-2 font-medium text-ivory">
                 <Loader2 className="w-4 h-4 text-gold animate-spin" />
-                {exportLabel ? `Encodage ${exportLabel}…` : 'Encodage vidéo en cours…'}
+                {exportLabel
+                  ? `Encodage ${exportLabel} — Scène ${String(exportSceneCurrent).padStart(2, '0')}/${String(exportSceneTotal || timeline.length).padStart(2, '0')}`
+                  : `Encodage scène ${String(exportSceneCurrent).padStart(2, '0')} / ${String(exportSceneTotal || timeline.length).padStart(2, '0')}…`}
               </span>
               <span className="font-mono text-gold tabular-nums">
                 {exportProgressPct}% · Temps restant : {formatSecondsCompact(remainingSec)}
@@ -1041,7 +1406,7 @@ export const MontageView: React.FC<MontageViewProps> = ({
               />
             </div>
             <p className="text-[11px] font-mono text-stone tabular-nums">
-              {formatSecondsCompact(exportElapsedSec)} / {formatSecondsCompact(activeExportTotal)}
+              {formatSecondsCompact(exportElapsedSec)} / {formatSecondsCompact(activeExportTotal)} · {canvasWidth}×{canvasHeight} · 30 ips
             </p>
           </div>
         )}
@@ -1134,6 +1499,32 @@ export const MontageView: React.FC<MontageViewProps> = ({
               }}
             />
           </label>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={useBrowserVoicePreview}
+            onClick={() => setUseBrowserVoicePreview((v) => !v)}
+            className={`min-h-[42px] w-full flex items-center justify-between px-3.5 py-2 rounded-xl border text-xs font-medium transition-colors cursor-pointer ${
+              useBrowserVoicePreview
+                ? 'border-gold bg-gold/10 text-ivory'
+                : 'border-border-subtle bg-obsidian text-stone hover:text-ivory'
+            }`}
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Mic className="w-3.5 h-3.5 text-gold shrink-0" />
+              Voix navigateur auto ({resolvedLang.label})
+            </span>
+            <span className={`font-mono text-[11px] ${useBrowserVoicePreview ? 'text-gold' : 'text-stone-dim'}`}>
+              {useBrowserVoicePreview ? 'ON' : 'OFF'}
+            </span>
+          </button>
+
+          {perSceneAudioCount > 0 && !voiceFile && (
+            <p className="text-[11px] font-mono text-gold tabular-nums">
+              {perSceneAudioCount} audio(s) par scène actif(s) — durées calées automatiquement.
+            </p>
+          )}
 
           {generatedAudioChapters.length > 0 && (
             <div className="space-y-1.5 pt-2 border-t border-border-subtle">
@@ -1367,15 +1758,15 @@ export const MontageView: React.FC<MontageViewProps> = ({
       </section>
       </div>
 
-      {/* Images par scène */}
+      {/* Médias & audio par scène (images, vidéos ou cartes stylisées automatiques) */}
       <section className="space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
           <div>
             <h3 className="text-xl font-display font-semibold text-ivory">
-              Images des scènes ({illustratedCount}/{project.scenes.length})
+              Médias &amp; voix par scène ({illustratedCount}/{project.scenes.length})
             </h3>
             <p className="text-xs sm:text-sm text-stone mt-0.5">
-              Importez vos images dans l&apos;ordre en une fois, ou scène par scène.
+              Générez via API, importez image ou vidéo depuis le téléphone, ou laissez la carte visuelle stylisée automatique.
             </p>
           </div>
 
@@ -1393,11 +1784,11 @@ export const MontageView: React.FC<MontageViewProps> = ({
 
             <label className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-crimson hover:bg-crimson-hover text-xs sm:text-sm font-semibold text-ivory cursor-pointer">
               <ImagePlus className="w-4 h-4" />
-              <span>Importer plusieurs images</span>
+              <span>Importer images / vidéos</span>
               <input
                 type="file"
                 multiple
-                accept="image/*"
+                accept="image/*,video/*"
                 className="sr-only"
                 onChange={(e) => {
                   handleBulkImportImages(e.target.files);
@@ -1411,7 +1802,9 @@ export const MontageView: React.FC<MontageViewProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3.5">
           {timeline.map((item) => {
             const numLabel = String(item.scene.number).padStart(2, '0');
-            const imgUrl = sceneImageUrls[item.scene.number];
+            const media = sceneMediaMap[item.scene.number];
+            const sceneAudio = sceneAudioMap[item.scene.number];
+            const isGen = generatingSceneNum === item.scene.number;
 
             return (
               <article
@@ -1423,21 +1816,40 @@ export const MontageView: React.FC<MontageViewProps> = ({
                     isPortrait ? 'aspect-[9/10]' : 'aspect-[16/9]'
                   }`}
                 >
-                  {imgUrl ? (
-                    <img
-                      src={imgUrl}
-                      alt={`Scène ${numLabel}`}
-                      className="w-full h-full object-cover"
-                    />
+                  {media ? (
+                    media.kind === 'video' ? (
+                      <video
+                        src={media.url}
+                        muted
+                        playsInline
+                        loop
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <img
+                        src={media.url}
+                        alt={`Scène ${numLabel}`}
+                        className="w-full h-full object-cover"
+                      />
+                    )
                   ) : (
-                    <div className="w-full h-full flex flex-col items-center justify-center text-stone-dim gap-1.5 p-4 text-center">
-                      <ImagePlus className="w-5 h-5" />
-                      <span className="text-xs">Aucune image</span>
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-[#2E0E14] via-[#140B0E] to-[#0A0A0C] text-ivory/90 gap-1.5 p-4 text-center">
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-gold">
+                        Carte auto stylisée
+                      </span>
+                      <span className="text-xs font-display font-semibold line-clamp-2">
+                        {item.scene.action || item.scene.locationName || item.scene.emotion}
+                      </span>
                     </div>
                   )}
                   <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-obsidian/85 text-[11px] font-mono text-gold tabular-nums">
                     {numLabel} · {formatSecondsCompact(item.startSec)}–{formatSecondsCompact(item.endSec)}
                   </span>
+                  {media?.kind === 'video' && (
+                    <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-crimson/90 text-[10px] font-mono uppercase text-ivory">
+                      Clip
+                    </span>
+                  )}
                 </div>
 
                 <div className="p-3.5 space-y-2.5 flex-1 flex flex-col justify-between">
@@ -1454,48 +1866,366 @@ export const MontageView: React.FC<MontageViewProps> = ({
                     >
                       {item.scene.scriptExcerpt}
                     </p>
+                    {sceneAudio && (
+                      <p className="text-[11px] font-mono text-gold truncate tabular-nums">
+                        Audio : {sceneAudio.name} ({formatSecondsCompact(sceneAudio.durationSec)})
+                      </p>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-2 pt-1">
-                    <label className="flex-1 min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-border-strong bg-surface-elevated hover:border-gold/50 text-xs font-medium text-ivory cursor-pointer">
-                      <Upload className="w-3.5 h-3.5 text-gold" />
-                      <span>{imgUrl ? 'Remplacer' : 'Importer'}</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="sr-only"
-                        onChange={(e) => {
-                          handleImportSingleImage(item.scene.number, e.target.files?.[0] ?? null);
-                          e.currentTarget.value = '';
-                        }}
-                      />
-                    </label>
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-center gap-1.5">
+                      <label className="flex-1 min-h-[38px] inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border-strong bg-surface-elevated hover:border-gold/50 text-xs font-medium text-ivory cursor-pointer">
+                        <Upload className="w-3.5 h-3.5 text-gold shrink-0" />
+                        <span className="truncate">{media ? 'Remplacer' : 'Image/Vidéo'}</span>
+                        <input
+                          type="file"
+                          accept="image/*,video/*"
+                          className="sr-only"
+                          onChange={(e) => {
+                            handleImportSingleMedia(item.scene.number, e.target.files?.[0] ?? null);
+                            e.currentTarget.value = '';
+                          }}
+                        />
+                      </label>
 
-                    <button
-                      type="button"
-                      onClick={() => handleScrub(item.startSec)}
-                      title="Aller à cette scène"
-                      className="min-h-[40px] px-3 py-1.5 rounded-lg border border-border-subtle hover:border-gold/40 text-xs text-stone hover:text-ivory cursor-pointer"
-                    >
-                      <Play className="w-3.5 h-3.5 text-gold" />
-                    </button>
-
-                    {imgUrl && (
                       <button
                         type="button"
-                        onClick={() => handleRemoveSceneImage(item.scene.number)}
-                        aria-label={`Retirer l'image de la scène ${numLabel}`}
-                        className="min-h-[40px] px-2.5 py-1.5 rounded-lg border border-border-subtle hover:border-crimson/40 text-stone hover:text-crimson-soft cursor-pointer"
+                        disabled={isGen}
+                        onClick={() =>
+                          void handleGenerateSceneVisual(item.scene.number, item.scene.imagePromptEn)
+                        }
+                        title="Générer le visuel via l'API configurée"
+                        className="min-h-[38px] inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border border-gold/45 bg-gold/10 hover:bg-gold/20 disabled:opacity-55 text-xs font-medium text-gold cursor-pointer"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        {isGen ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        <span className="hidden sm:inline">Générer</span>
                       </button>
-                    )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleScrub(item.startSec)}
+                        title="Aller à cette scène"
+                        className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-border-subtle hover:border-gold/40 text-xs text-stone hover:text-ivory cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5 text-gold" />
+                      </button>
+
+                      {media && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveSceneMedia(item.scene.number)}
+                          aria-label={`Retirer le média de la scène ${numLabel}`}
+                          className="min-h-[38px] px-2 py-1.5 rounded-lg border border-border-subtle hover:border-crimson/40 text-stone hover:text-crimson-soft cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <label className="flex-1 min-h-[34px] inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-lg border border-border-subtle bg-obsidian hover:border-gold/40 text-[11px] text-stone hover:text-ivory cursor-pointer">
+                        <Volume2 className="w-3 h-3 text-gold shrink-0" />
+                        <span className="truncate">
+                          {sceneAudio ? 'Remplacer audio scène' : 'Audio voix off scène (.mp3/.wav)'}
+                        </span>
+                        <input
+                          type="file"
+                          accept=".mp3,.wav,audio/mpeg,audio/wav,audio/x-wav,audio/*"
+                          className="sr-only"
+                          onChange={(e) => {
+                            void handleImportSceneAudio(item.scene.number, e.target.files?.[0] ?? null);
+                            e.currentTarget.value = '';
+                          }}
+                        />
+                      </label>
+                      {sceneAudio && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveSceneAudio(item.scene.number)}
+                          aria-label={`Retirer l'audio de la scène ${numLabel}`}
+                          className="min-h-[34px] px-2 py-1 rounded-lg border border-border-subtle hover:border-crimson/40 text-stone hover:text-crimson-soft cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               </article>
             );
           })}
         </div>
+      </section>
+
+      {/* Feuille de route chronologique */}
+      <section className="rounded-2xl border border-border-subtle bg-surface overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setShowRoadmap((v) => !v)}
+          className="w-full px-5 py-4 flex items-center justify-between gap-3 bg-surface-elevated/60 hover:bg-surface-elevated transition-colors cursor-pointer text-start"
+        >
+          <div className="space-y-0.5">
+            <p className="text-xs font-mono uppercase tracking-[0.18em] text-gold tabular-nums">
+              Feuille de route chronologique · {timeline.length} scènes
+            </p>
+            <p className="text-xs text-stone">
+              Correspondance minuteur, voix off, prompt visuel, ambiance musicale et bruitages conseillés.
+            </p>
+          </div>
+          {showRoadmap ? (
+            <ChevronUp className="w-4 h-4 text-gold shrink-0" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-gold shrink-0" />
+          )}
+        </button>
+
+        {showRoadmap && (
+          <div className="divide-y divide-border-subtle">
+            {timeline.map((item) => {
+              const numLabel = String(item.scene.number).padStart(2, '0');
+              const promptKey = `rm-prompt-${item.scene.number}`;
+              return (
+                <div
+                  key={item.scene.number}
+                  className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start"
+                >
+                  <div className="lg:col-span-2 space-y-1">
+                    <p className="font-mono text-sm font-semibold text-ivory tabular-nums">
+                      Scène {numLabel}
+                    </p>
+                    <p className="font-mono text-xs text-gold tabular-nums">
+                      {formatSecondsCompact(item.startSec)} – {formatSecondsCompact(item.endSec)}
+                    </p>
+                    <p className="text-[11px] text-stone-dim tabular-nums">
+                      ~{Math.round(item.durationSec)} s
+                    </p>
+                  </div>
+
+                  <div className="lg:col-span-4 space-y-1">
+                    <p className="text-[10px] font-mono uppercase tracking-wider text-stone-dim">
+                      Voix off
+                    </p>
+                    <p
+                      dir={isRtl ? 'rtl' : 'ltr'}
+                      className={`text-xs sm:text-sm text-ivory/90 leading-relaxed ${
+                        isRtl ? 'text-right' : 'text-left'
+                      }`}
+                    >
+                      {item.scene.scriptExcerpt}
+                    </p>
+                  </div>
+
+                  <div className="lg:col-span-3 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-stone-dim">
+                        Prompt visuel
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyRoadmapText(
+                            promptKey,
+                            item.scene.imagePromptEn,
+                            `Prompt scène ${numLabel}`
+                          )
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] text-gold hover:text-gold-soft cursor-pointer"
+                      >
+                        {copiedRoadmapKey === promptKey ? (
+                          <>
+                            <Check className="w-3 h-3" />
+                            Copié
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            Copier
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <p className="rounded-lg bg-obsidian border border-border-subtle p-2.5 font-mono text-[11px] text-ivory/80 leading-snug line-clamp-4 break-words">
+                      {item.scene.imagePromptEn}
+                    </p>
+                  </div>
+
+                  <div className="lg:col-span-3 space-y-2 text-xs">
+                    <div>
+                      <p className="text-[10px] font-mono uppercase tracking-wider text-gold/85">
+                        Ambiance musicale
+                      </p>
+                      <p className="text-ivory/85 mt-0.5 leading-snug">
+                        {item.scene.musicMood || 'Nappe discrète adaptée à l’émotion'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-mono uppercase tracking-wider text-gold/85">
+                        Bruitages conseillés
+                      </p>
+                      <p className="text-stone mt-0.5 leading-snug">
+                        {item.scene.soundEffects || 'Ambiance subtile du décor'}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Pack Publication & Concept de miniature */}
+      <section className="rounded-2xl border border-gold/35 bg-surface p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <p className="inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-[0.18em] text-gold">
+              <Sparkles className="w-3.5 h-3.5" />
+              Pack Publication &amp; Miniature
+            </p>
+            <p className="text-xs text-stone">
+              Titre accrocheur, description courte chapitrée, hashtags ciblés et concept de miniature.
+            </p>
+          </div>
+          {(onSavePublicationPack || onSaveThumbnailConcepts) && (
+            <button
+              type="button"
+              disabled={isGeneratingMontagePack}
+              onClick={() => void handleGeneratePackAndThumbnail()}
+              className="min-h-[40px] w-full sm:w-auto shrink-0 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-crimson hover:bg-crimson-hover disabled:opacity-60 text-xs font-semibold text-ivory transition-colors cursor-pointer"
+            >
+              {isGeneratingMontagePack ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  Génération…
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {montagePack ? 'Régénérer le pack' : 'Générer le pack & miniature'}
+                </>
+              )}
+            </button>
+          )}
+        </div>
+
+        {(montagePack || montageThumb) ? (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2 border-t border-border-subtle">
+            {montagePack && (
+              <div className="space-y-3">
+                {montagePack.titles[0] && (
+                  <div className="rounded-xl bg-obsidian/70 border border-border-subtle p-3 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-gold">
+                        Titre accrocheur
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyRoadmapText('mp-title', montagePack.titles[0], 'Titre')
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] text-stone hover:text-gold cursor-pointer"
+                      >
+                        {copiedRoadmapKey === 'mp-title' ? <Check className="w-3 h-3 text-gold" /> : <Copy className="w-3 h-3 text-gold" />}
+                        Copier
+                      </button>
+                    </div>
+                    <p className="text-sm font-medium text-ivory">{montagePack.titles[0]}</p>
+                  </div>
+                )}
+
+                <div className="rounded-xl bg-obsidian/70 border border-border-subtle p-3 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-gold">
+                      Description &amp; chapitres
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopyRoadmapText('mp-desc', montageDescription, 'Description')
+                      }
+                      className="inline-flex items-center gap-1 text-[11px] text-stone hover:text-gold cursor-pointer"
+                    >
+                      {copiedRoadmapKey === 'mp-desc' ? <Check className="w-3 h-3 text-gold" /> : <Copy className="w-3 h-3 text-gold" />}
+                      Copier
+                    </button>
+                  </div>
+                  <pre className="text-xs text-ivory/85 font-sans whitespace-pre-wrap leading-relaxed max-h-[150px] overflow-y-auto">
+                    {montageDescription}
+                  </pre>
+                </div>
+
+                {montagePack.hashtags.length > 0 && (
+                  <div className="rounded-xl bg-obsidian/70 border border-border-subtle p-3 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-gold">
+                        {montagePack.hashtags.length} hashtags
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyRoadmapText(
+                            'mp-tags',
+                            montagePack.hashtags.join(' '),
+                            'Hashtags'
+                          )
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] text-stone hover:text-gold cursor-pointer"
+                      >
+                        {copiedRoadmapKey === 'mp-tags' ? <Check className="w-3 h-3 text-gold" /> : <Copy className="w-3 h-3 text-gold" />}
+                        Copier
+                      </button>
+                    </div>
+                    <p className="text-xs text-gold/95 leading-relaxed">
+                      {montagePack.hashtags.join(' ')}
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {montageThumb && (
+              <div className="rounded-xl bg-obsidian/70 border border-border-subtle p-3.5 space-y-2.5 h-fit">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-mono uppercase tracking-wider text-gold">
+                    Concept de miniature
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyRoadmapText(
+                        'mp-thumb',
+                        montageThumb.promptEn,
+                        'Prompt miniature'
+                      )
+                    }
+                    className="inline-flex items-center gap-1 text-[11px] text-stone hover:text-gold cursor-pointer"
+                  >
+                    {copiedRoadmapKey === 'mp-thumb' ? <Check className="w-3 h-3 text-gold" /> : <Copy className="w-3 h-3 text-gold" />}
+                    Copier le prompt
+                  </button>
+                </div>
+                <p className="text-sm font-semibold text-ivory">
+                  Texte : « {montageThumb.overlayText} »
+                </p>
+                <p className="text-xs text-stone leading-relaxed">
+                  {montageThumb.angleLabel} · Format {montageThumb.format}
+                </p>
+                <p className="rounded-lg bg-surface border border-border-subtle p-2.5 font-mono text-[11px] text-ivory/80 leading-snug break-words">
+                  {montageThumb.promptEn}
+                </p>
+              </div>
+            )}
+          </div>
+        ) : (
+          <p className="text-xs text-stone">
+            Cliquez sur « Générer le pack &amp; miniature » pour créer votre titre, description chapitrée, hashtags et concept de miniature.
+          </p>
+        )}
       </section>
     </div>
   );
